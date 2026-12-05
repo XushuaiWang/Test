@@ -10,14 +10,14 @@ def count_parameters(model):
 
 
 def model_factory(config):
-    if config['Net_Type'][0] == 'T':
-        model = Transformer(config, num_classes=config['num_labels'])
-    elif config['Net_Type'][0] == 'CC-T':
-        model = CasualConvTran(config, num_classes=config['num_labels'])
-    else:
-        model = PatchMTSC(config, num_classes=config['num_labels'])
-
-    return model
+    net_type = config['Net_Type']
+    if isinstance(net_type, (list, tuple)):
+        net_type, = net_type
+    if net_type == 'T':
+        return Transformer(config, num_classes=config['num_labels'])
+    if net_type == 'C-T':
+        return PatchMTSC(config, num_classes=config['num_labels'])
+    raise ValueError(f'Unsupported model architecture: {net_type}')
 
 
 class Transformer(nn.Module):
@@ -36,19 +36,19 @@ class Transformer(nn.Module):
             nn.LayerNorm(emb_size, eps=1e-5)
         )
 
-        if self.Fix_pos_encode == 'Sin':
+        if self.Fix_pos_encode in ('tAPE', 'Sin'):
             self.Fix_Position = tAPE(emb_size, dropout=config['dropout'], max_len=seq_len)
         elif config['Fix_pos_encode'] == 'Learn':
             self.Fix_Position = LearnablePositionalEncoding(emb_size, dropout=config['dropout'], max_len=seq_len)
 
         self.LayerNorm1 = nn.LayerNorm(emb_size, eps=1e-5)
         self.LayerNorm2 = nn.LayerNorm(emb_size, eps=1e-5)
-        if self.Rel_pos_encode == 'Scalar':
-            self.attention_layer = Attention_Rel_Scl(emb_size, num_heads, seq_len, config['dropout'])
+        if self.Rel_pos_encode in ('eRPE', 'Scalar'):
+            self.attention_layer = Attention_Rel_Scl(emb_size, num_heads, seq_len)
         elif self.Rel_pos_encode == 'Vector':
-            self.attention_layer = Attention_Rel_Vec(emb_size, num_heads, seq_len, config['dropout'])
+            self.attention_layer = Attention_Rel_Vec(emb_size, num_heads, seq_len)
         else:
-            self.attention_layer = Attention(emb_size, num_heads, config['dropout'])
+            self.attention_layer = Attention(emb_size, num_heads)
 
         self.FeedForward = nn.Sequential(
             nn.Linear(emb_size, dim_ff),
@@ -193,11 +193,11 @@ class PatchScaleEncoder(nn.Module):
         )
 
         if config['Rel_pos_encode'] == 'eRPE':
-            self.attention_layer = Attention_Rel_Scl(patch_dim, num_heads, patch_len, dropout)
+            self.attention_layer = Attention_Rel_Scl(patch_dim, num_heads, patch_len)
         elif config['Rel_pos_encode'] == 'Vector':
-            self.attention_layer = Attention_Rel_Vec(patch_dim, num_heads, patch_len, dropout)
+            self.attention_layer = Attention_Rel_Vec(patch_dim, num_heads, patch_len)
         else:
-            self.attention_layer = Attention(patch_dim, num_heads, dropout)
+            self.attention_layer = Attention(patch_dim, num_heads)
 
         self.LayerNorm = nn.LayerNorm(patch_dim, eps=1e-5)
         self.LayerNorm2 = nn.LayerNorm(patch_dim, eps=1e-5)
@@ -546,99 +546,6 @@ class PatchMTSC(nn.Module):
                                       missing_keys, unexpected_keys, error_msgs)
 
 
-class CasualConvTran(nn.Module):
-    def __init__(self, config, num_classes):
-        super().__init__()
-        # Parameters Initialization -----------------------------------------------
-        channel_size, seq_len = config['Data_shape'][1], config['Data_shape'][2]
-        emb_size = config['emb_size']
-        num_heads = config['num_heads']
-        dim_ff = config['dim_ff']
-        self.Fix_pos_encode = config['Fix_pos_encode']
-        self.Rel_pos_encode = config['Rel_pos_encode']
-        # Embedding Layer -----------------------------------------------------------
-        self.causal_Conv1 = nn.Sequential(CausalConv1d(channel_size, emb_size, kernel_size=8, stride=2, dilation=1),
-                                          nn.BatchNorm1d(emb_size), nn.GELU())
-
-        self.causal_Conv2 = nn.Sequential(CausalConv1d(emb_size, emb_size, kernel_size=5, stride=2, dilation=2),
-                                          nn.BatchNorm1d(emb_size), nn.GELU())
-
-        self.causal_Conv3 = nn.Sequential(CausalConv1d(emb_size, emb_size, kernel_size=3, stride=2, dilation=2),
-                                          nn.BatchNorm1d(emb_size), nn.GELU())
-
-        if self.Fix_pos_encode == 'tAPE':
-            self.Fix_Position = tAPE(emb_size, dropout=config['dropout'], max_len=seq_len)
-        elif self.Fix_pos_encode == 'Sin':
-            self.Fix_Position = tAPE(emb_size, dropout=config['dropout'], max_len=seq_len)
-        elif config['Fix_pos_encode'] == 'Learn':
-            self.Fix_Position = LearnablePositionalEncoding(emb_size, dropout=config['dropout'], max_len=seq_len)
-
-        if self.Rel_pos_encode == 'eRPE':
-            self.attention_layer = Attention_Rel_Scl(emb_size, num_heads, seq_len, config['dropout'])
-        elif self.Rel_pos_encode == 'Vector':
-            self.attention_layer = Attention_Rel_Vec(emb_size, num_heads, seq_len, config['dropout'])
-        else:
-            self.attention_layer = Attention(emb_size, num_heads, config['dropout'])
-
-        self.LayerNorm = nn.LayerNorm(emb_size, eps=1e-5)
-        self.LayerNorm2 = nn.LayerNorm(emb_size, eps=1e-5)
-
-        self.FeedForward = nn.Sequential(
-            nn.Linear(emb_size, dim_ff),
-            nn.ReLU(),
-            nn.Dropout(config['dropout']),
-            nn.Linear(dim_ff, emb_size),
-            nn.Dropout(config['dropout']))
-
-        self.gap = nn.AdaptiveAvgPool1d(1)
-        self.flatten = nn.Flatten()
-        self.out = nn.Linear(emb_size, num_classes)
-
-    def forward(self, x):
-        x = x.unsqueeze(1)
-        x_src = self.embed_layer(x)
-        x_src = self.embed_layer2(x_src).squeeze(2)
-        x_src = x_src.permute(0, 2, 1)
-        if self.Fix_pos_encode != 'None':
-            x_src_pos = self.Fix_Position(x_src)
-            att = x_src + self.attention_layer(x_src_pos)
-        else:
-            att = x_src + self.attention_layer(x_src)
-        att = self.LayerNorm(att)
-        out = att + self.FeedForward(att)
-        out = self.LayerNorm2(out)
-        out = out.permute(0, 2, 1)
-        out = self.gap(out)
-        out = self.flatten(out)
-        out = self.out(out)
-
-        return out
-
-
-class CausalConv1d(nn.Conv1d):
-    def __init__(self,
-                 in_channels,
-                 out_channels,
-                 kernel_size,
-                 stride=1,
-                 dilation=1,
-                 groups=1,
-                 bias=True):
-        super(CausalConv1d, self).__init__(
-            in_channels,
-            out_channels,
-            kernel_size=kernel_size,
-            stride=stride,
-            padding=0,
-            dilation=dilation,
-            groups=groups,
-            bias=bias)
-
-        self.__padding = (kernel_size - 1) * dilation
-
-    def forward(self, x):
-        return super(CausalConv1d, self).forward(nn.functional.pad(x, (self.__padding, 0)))
-
 class Dot_Graph_Construction_weights(nn.Module):
     def __init__(self, input_dim):
         super().__init__()
@@ -711,8 +618,10 @@ class MPNN_mk_v2(nn.Module):
         self.theta = nn.ModuleList([nn.Linear(input_dim, output_dim)])
         self.bn1 = nn.GroupNorm(4, output_dim)
 
-    def forward(self, node_features, adjacency):
-        messages = self.theta[0](torch.bmm(adjacency, node_features))
+    def forward(self, node_features, adjacency=None):
+        if adjacency is not None:
+            node_features = torch.bmm(adjacency, node_features)
+        messages = self.theta[0](node_features)
         normalized = self.bn1(messages.transpose(-1, -2)).transpose(-1, -2)
         return F.leaky_relu(normalized)
 
@@ -722,6 +631,7 @@ class GraphConvpoolMPNN_block_v6(nn.Module):
                  graph_mode='distance', global_top_k=0):
         super(GraphConvpoolMPNN_block_v6, self).__init__()
         self.time_window_size = time_window_size
+        self.self_loops_only = graph_mode in ('global', 'local_global') and decay == 0
 
         self.graph_construction = (
             LocalGlobalGraph(input_dim, global_top_k=global_top_k, include_local=graph_mode == 'local_global')
@@ -737,10 +647,13 @@ class GraphConvpoolMPNN_block_v6(nn.Module):
         num_nodes = x.size(1)
         if num_nodes > self.time_window_size:
             raise ValueError(f'MPNN supports up to {self.time_window_size} nodes, received {num_nodes}.')
+        normalized = self.BN(x.transpose(-1, -2)).transpose(-1, -2)
+        if self.self_loops_only:
+            # Zero neighbor mass makes aggregation the identity for both global graph modes.
+            return self.MPNN(normalized.contiguous())
         # The leading submatrix gives the same relative-distance weights for a shorter scale.
         distance_weights = self.pre_relation[:num_nodes, :num_nodes]
         adjacency = self.graph_construction(x, distance_weights)
-        normalized = self.BN(x.transpose(-1, -2)).transpose(-1, -2)
         return self.MPNN(normalized, adjacency)
 
 

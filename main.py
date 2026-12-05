@@ -17,7 +17,7 @@ from Training import SupervisedTrainer, train_runner
 logger = logging.getLogger('__main__')
 
 
-def parse_normalization(value):
+def parse_bool(value):
     value = value.lower()
     if value not in ('true', 'false'):
         raise argparse.ArgumentTypeError('expected True or False')
@@ -28,9 +28,10 @@ parser = argparse.ArgumentParser(description='Train and evaluate PatchMTSC.')
 data = parser.add_argument_group('Data and output')
 data.add_argument('--data_path', default='Dataset/UEA/', choices=('Dataset/UEA/', 'Dataset/Segmentation/'),
                   help='Dataset archive')
-data.add_argument('--single_dataset', default='Libras', help='Dataset to train in single-dataset mode')
-data.add_argument('--runs_number', type=bool, default=False, help='Pass True to run all datasets')
-data.add_argument('--Norm', type=parse_normalization, default=False, help='Normalize UEA data (True or False)')
+data.add_argument('--single_dataset', default='ERing', help='Dataset to train in single-dataset mode')
+data.add_argument('--runs_number', type=parse_bool, nargs='?', const=True, default=False,
+                  help='Run all datasets (True or False)')
+data.add_argument('--Norm', type=parse_bool, default=False, help='Normalize UEA data (True or False)')
 data.add_argument('--val_ratio', type=float, default=0.2, help='Validation fraction when preprocessing UEA data')
 data.add_argument('--output_dir', default='Results', help='Root directory for checkpoints and results')
 data.add_argument('--run_name', help='Optional experiment label included in the run directory name')
@@ -40,7 +41,7 @@ model_args.add_argument('--temporal_cnn', choices=('multiscale_3', 'multiscale',
                         help='Choose the 3-branch, 4-branch, or original single temporal convolution')
 model_args.add_argument('--variable_fusion', choices=('dynamic', 'none'), default='dynamic',
                         help='Mix original variables with sample-specific attention before spatial convolution')
-model_args.add_argument('--Net_Type', default=['C-T'], choices=('T', 'C-T'),
+model_args.add_argument('--Net_Type', default='C-T', choices=('T', 'C-T'),
                         help='Model architecture')
 model_args.add_argument('--emb_size', type=int, default=64, help='Embedding width')
 model_args.add_argument('--d_model_patch', type=int, default=16, help='Patch token embedding width')
@@ -70,7 +71,8 @@ model_args.add_argument('--mpnn_graph', choices=('global', 'local_global', 'dist
 model_args.add_argument('--mpnn_global_topk', type=int, default=3,
                         help='Maximum global neighbors per node. Use 0 for the dense global graph.')
 model_args.add_argument('--weight_decay', type=float, default=0.0, help='Graph distance decay setting')
-model_args.add_argument('--dropout', type=float, default=0.3, help='Attention and feed-forward dropout')
+model_args.add_argument('--dropout', type=float, default=0.3,
+                        help='Dropout for positional encoding, cross-scale attention, and feed-forward layers')
 model_args.add_argument('--pap_dropout', type=float, default=0.0, help='Residual attention pooling dropout')
 
 training = parser.add_argument_group('Training')
