@@ -1,15 +1,13 @@
-import os
 import argparse
 import logging
-import pandas as pd
-import numpy as np
 import warnings
+from pathlib import Path
+
 warnings.filterwarnings("ignore")
 from torch.utils.data import DataLoader
-from torch.utils.tensorboard import SummaryWriter
-from art import *
+from art import text2art
 # Import Project Modules -----------------------------------------------------------------------------------------------
-from utils import Setup, Initialization, Data_Loader, dataset_class, Data_Verifier
+from utils import Setup, Initialization, Data_Loader, dataset_class, Data_Verifier, write_csv, write_json
 from Models.model import model_factory, count_parameters
 from Models.optimizers import get_optimizer
 from Models.loss import get_loss_module
@@ -30,11 +28,12 @@ parser = argparse.ArgumentParser(description='Train and evaluate PatchMTSC.')
 data = parser.add_argument_group('Data and output')
 data.add_argument('--data_path', default='Dataset/UEA/', choices=('Dataset/UEA/', 'Dataset/Segmentation/'),
                   help='Dataset archive')
-data.add_argument('--single_dataset', default='JapaneseVowels', help='Dataset to train in single-dataset mode')
+data.add_argument('--single_dataset', default='Libras', help='Dataset to train in single-dataset mode')
 data.add_argument('--runs_number', type=bool, default=False, help='Pass True to run all datasets')
 data.add_argument('--Norm', type=parse_normalization, default=False, help='Normalize UEA data (True or False)')
 data.add_argument('--val_ratio', type=float, default=0.2, help='Validation fraction when preprocessing UEA data')
 data.add_argument('--output_dir', default='Results', help='Root directory for checkpoints and results')
+data.add_argument('--run_name', help='Optional experiment label included in the run directory name')
 
 model_args = parser.add_argument_group('Model')
 model_args.add_argument('--temporal_cnn', choices=('multiscale_3', 'multiscale', 'single'), default='multiscale_3',
@@ -66,10 +65,12 @@ model_args.add_argument('--patch_fusion', choices=('learned_weighted', 'token_dy
 model_args.add_argument('--mpnn_mode', choices=('per_scale_single', 'per_scale', 'shared', 'unified'),
                         default='per_scale_single',
                         help='Use one MPNN per scale or select how to arrange a pair of MPNNs')
-model_args.add_argument('--mpnn_graph', choices=('local_global', 'distance'), default='local_global',
-                        help='Fuse local and global neighbors or use the original distance graph in single MPNNs')
-model_args.add_argument('--weight_decay', type=float, default=1, help='Graph distance decay setting')
-model_args.add_argument('--dropout', type=float, default=0.5, help='Attention and feed-forward dropout')
+model_args.add_argument('--mpnn_graph', choices=('global', 'local_global', 'distance'), default='global',
+                        help='Use the sparse global graph, fuse it with the local graph, or use the distance graph')
+model_args.add_argument('--mpnn_global_topk', type=int, default=3,
+                        help='Maximum global neighbors per node. Use 0 for the dense global graph.')
+model_args.add_argument('--weight_decay', type=float, default=0.0, help='Graph distance decay setting')
+model_args.add_argument('--dropout', type=float, default=0.3, help='Attention and feed-forward dropout')
 model_args.add_argument('--pap_dropout', type=float, default=0.0, help='Residual attention pooling dropout')
 
 training = parser.add_argument_group('Training')
@@ -88,141 +89,101 @@ runtime.add_argument('--cpu_threads', type=int, default=0,
                      help='PyTorch CPU threads. Use 0 to keep the PyTorch default')
 
 
+SUMMARY_COLUMNS = (
+    'dataset', 'seed', 'best_epoch', 'key_metric', 'val_accuracy', 'val_loss',
+    'test_accuracy', 'test_loss', 'test_precision', 'train_seconds', 'checkpoint',
+)
+
+
+def run_dataset(dataset, data_dir, results_dir, config, device):
+    config = dict(config, data_dir=str(data_dir))
+    results_dir.mkdir(parents=True, exist_ok=True)
+    print(text2art(dataset, font='small'))
+    logger.info('Loading data for %s', dataset)
+    data = Data_Loader(config)
+    loaders = {
+        split: DataLoader(
+            dataset_class(data[f'{split}_data'], data[f'{split}_label']),
+            batch_size=config['batch_size'], shuffle=True, pin_memory=device.type == 'cuda',
+        )
+        for split in ('train', 'val', 'test')
+    }
+
+    config['Data_shape'] = data['train_data'].shape
+    config['num_labels'] = int(max(data['train_label'])) + 1
+    model = model_factory(config).to(device)
+    parameter_count = count_parameters(model)
+    logger.info('Model:\n%s', model)
+    logger.info('Total number of parameters: %d', parameter_count)
+    optim_class = get_optimizer('RAdam')
+    optimizer = optim_class(model.parameters(), lr=config['lr'], weight_decay=0)
+    config['optimizer'] = optimizer
+    loss_module = get_loss_module()
+    checkpoint = results_dir / 'checkpoints' / 'model_best.pth'
+
+    trainer = SupervisedTrainer(model, loaders['train'], device, loss_module, optimizer,
+                                l2_reg=0, print_conf_mat=False)
+    val_evaluator = SupervisedTrainer(model, loaders['val'], device, loss_module, print_conf_mat=False)
+    logger.info('Starting training')
+    best_epoch, validation, train_seconds = train_runner(
+        config, model, trainer, val_evaluator, checkpoint, results_dir=results_dir,
+    )
+    model, _, _ = load_model(model, checkpoint, optimizer)
+    evaluator = SupervisedTrainer(model, loaders['test'], device, loss_module, print_conf_mat=True)
+    test, details = evaluator.evaluate(keep_all=True)
+    logger.info('Best Model Test Summary: loss=%.6f, accuracy=%.6f, precision=%.6f',
+                test['loss'], test['accuracy'], test['precision'])
+
+    summary_row = {
+        'dataset': dataset,
+        'seed': config['seed'],
+        'best_epoch': best_epoch,
+        'key_metric': config['key_metric'],
+        'val_accuracy': validation['accuracy'],
+        'val_loss': validation['loss'],
+        'test_accuracy': float(test['accuracy']),
+        'test_loss': float(test['loss']),
+        'test_precision': float(test['precision']),
+        'train_seconds': train_seconds,
+        'checkpoint': checkpoint.relative_to(config['output_dir']).as_posix(),
+    }
+    write_csv(
+        results_dir / 'predictions.csv', ('sample_index', 'target', 'prediction', 'confidence'),
+        sorted(details['predictions'], key=lambda row: row['sample_index']),
+    )
+    write_json(results_dir / 'metrics.json', {
+        **summary_row,
+        'data_dir': config['data_dir'],
+        'data_shape': config['Data_shape'],
+        'num_labels': config['num_labels'],
+        'parameter_count': parameter_count,
+        'samples': {split: len(loader.dataset) for split, loader in loaders.items()},
+        'device': str(device),
+    })
+    return summary_row
+
+
+def run_experiment(config, device):
+    run_dir = Path(config['output_dir'])
+    summary_path = run_dir / 'summary.csv'
+    summary_rows = []
+    write_csv(summary_path, SUMMARY_COLUMNS, summary_rows)
+    for dataset, data_dir in Data_Verifier(config).items():
+        results_dir = run_dir / 'datasets' / dataset if config['runs_number'] else run_dir
+        summary_rows.append(run_dataset(dataset, data_dir, results_dir, config, device))
+        write_csv(summary_path, SUMMARY_COLUMNS, summary_rows)
+    logger.info('Experiment summary saved to %s', summary_path)
+
+
 if __name__ == '__main__':
     args = parser.parse_args()
     if args.ffn_kernel_size < 1:
         parser.error('--ffn_kernel_size must be a positive integer')
+    if args.mpnn_global_topk < 0:
+        parser.error('--mpnn_global_topk must be nonnegative')
     try:
         device = Initialization(vars(args))
+        config = Setup(args)
     except ValueError as error:
         parser.error(str(error))
-    config = Setup(args)
-    pin_memory = device.type == 'cuda'
-    dataset_paths = Data_Verifier(config)
-    All_Results = ['Datasets', 'PatchMTSC']  # Use to store the accuracy of PatchMTSC in e.g "Result/Datasets/UEA"
-
-    if config['runs_number']:
-        for problem, data_dir in dataset_paths.items():
-            config['data_dir'] = str(data_dir)
-            print(text2art(problem, font='small'))  # font='small'
-            print("Now run the dataset:", problem)
-            # print("output dir:", os.path.join(config['pred_dir'] + '/' + problem + '.csv'))
-            # ------------------------------------ Load Data ---------------------------------------------------------------
-            logger.info("Loading Data ...")
-            Data = Data_Loader(config)
-            train_dataset = dataset_class(Data['train_data'], Data['train_label'])
-            val_dataset = dataset_class(Data['val_data'], Data['val_label'])
-            test_dataset = dataset_class(Data['test_data'], Data['test_label'])
-
-            train_loader = DataLoader(dataset=train_dataset, batch_size=config['batch_size'], shuffle=True,
-                                      pin_memory=pin_memory)
-            val_loader = DataLoader(dataset=val_dataset, batch_size=config['batch_size'], shuffle=True,
-                                    pin_memory=pin_memory)
-            test_loader = DataLoader(dataset=test_dataset, batch_size=config['batch_size'], shuffle=True,
-                                     pin_memory=pin_memory)
-            # --------------------------------------------------------------------------------------------------------------
-            # -------------------------------------------- Build Model -----------------------------------------------------
-            dic_position_results = [problem]
-
-            logger.info("Creating model ...")
-            config['Data_shape'] = Data['train_data'].shape
-            config['num_labels'] = int(max(Data['train_label'])) + 1
-            model = model_factory(config)
-            logger.info("Model:\n{}".format(model))
-            logger.info("Total number of parameters: {}".format(count_parameters(model)))
-            # -------------------------------------------- Model Initialization ------------------------------------
-            model.to(device)
-            optim_class = get_optimizer("RAdam")
-            config['optimizer'] = optim_class(model.parameters(), lr=config['lr'], weight_decay=0)
-            config['loss_module'] = get_loss_module()
-            save_path = os.path.join(config['save_dir'], problem, 'model_best.pth')
-            tensorboard_writer = SummaryWriter('summary')
-            # ---------------------------------------------- Training The Model ------------------------------------
-            logger.info('Starting training...')
-            trainer = SupervisedTrainer(model, train_loader, device, config['loss_module'], config['optimizer'],
-                                        l2_reg=0,
-                                        print_conf_mat=False)
-            val_evaluator = SupervisedTrainer(model, val_loader, device, config['loss_module'],
-                                              print_conf_mat=False)
-
-            train_runner(config, model, trainer, val_evaluator, save_path)
-            best_model, optimizer, start_epoch = load_model(model, save_path, config['optimizer'])
-            best_model.to(device)
-
-            best_test_evaluator = SupervisedTrainer(best_model, test_loader, device, config['loss_module'],
-                                                    print_conf_mat=True)
-            best_aggr_metrics_test, all_metrics = best_test_evaluator.evaluate(keep_all=True)
-            print_str = 'Best Model Test Summary: '
-            for k, v in best_aggr_metrics_test.items():
-                print_str += '{}: {} | '.format(k, v)
-            print(print_str)
-            dic_position_results.append(all_metrics['total_accuracy'])
-            problem_df = pd.DataFrame(dic_position_results)
-            problem_df.to_csv(os.path.join(config['pred_dir'] + '/' + problem + '.csv'))
-
-            All_Results = np.vstack((All_Results, dic_position_results))
-    else:
-        problem = config['single_dataset']
-        config['data_dir'] = str(dataset_paths[problem])
-        print(text2art(problem, font='small'))  # font='small'
-        print("Now run the dataset:", problem)
-        # ------------------------------------ Load Data ---------------------------------------------------------------
-        logger.info("Loading Data ...")
-        Data = Data_Loader(config)
-        train_dataset = dataset_class(Data['train_data'], Data['train_label'])
-        val_dataset = dataset_class(Data['val_data'], Data['val_label'])
-        test_dataset = dataset_class(Data['test_data'], Data['test_label'])
-
-        train_loader = DataLoader(dataset=train_dataset, batch_size=config['batch_size'], shuffle=True,
-                                  pin_memory=pin_memory)
-        val_loader = DataLoader(dataset=val_dataset, batch_size=config['batch_size'], shuffle=True,
-                                pin_memory=pin_memory)
-        test_loader = DataLoader(dataset=test_dataset, batch_size=config['batch_size'], shuffle=True,
-                                 pin_memory=pin_memory)
-        # --------------------------------------------------------------------------------------------------------------
-        # -------------------------------------------- Build Model -----------------------------------------------------
-        dic_position_results = [problem]
-
-        logger.info("Creating model ...")
-        config['Data_shape'] = Data['train_data'].shape
-        channel_size, seq_len = config['Data_shape'][1], config['Data_shape'][2]
-        print("Squence length:", seq_len)
-        config['num_labels'] = int(max(Data['train_label'])) + 1
-        model = model_factory(config)
-        logger.info("Model:\n{}".format(model))
-        logger.info("Total number of parameters: {}".format(count_parameters(model)))
-        # -------------------------------------------- Model Initialization ------------------------------------
-        model.to(device)
-        optim_class = get_optimizer("RAdam")
-        config['optimizer'] = optim_class(model.parameters(), lr=config['lr'], weight_decay=0)
-        config['loss_module'] = get_loss_module()
-        save_path = os.path.join(config['save_dir'], problem, 'model_best.pth')
-        tensorboard_writer = SummaryWriter('summary')
-        # ---------------------------------------------- Training The Model ------------------------------------
-        logger.info('Starting training...')
-        trainer = SupervisedTrainer(model, train_loader, device, config['loss_module'], config['optimizer'],
-                                    l2_reg=0,
-                                    print_conf_mat=False)
-        val_evaluator = SupervisedTrainer(model, val_loader, device, config['loss_module'],
-                                          print_conf_mat=False)
-
-        train_runner(config, model, trainer, val_evaluator, save_path)
-        best_model, optimizer, start_epoch = load_model(model, save_path, config['optimizer'])
-        best_model.to(device)
-
-        best_test_evaluator = SupervisedTrainer(best_model, test_loader, device, config['loss_module'],
-                                                print_conf_mat=True)
-        best_aggr_metrics_test, all_metrics = best_test_evaluator.evaluate(keep_all=True)
-        print_str = 'Best Model Test Summary: '
-        for k, v in best_aggr_metrics_test.items():
-            print_str += '{}: {} | '.format(k, v)
-        print(print_str)
-        dic_position_results.append(all_metrics['total_accuracy'])
-        problem_df = pd.DataFrame(dic_position_results)
-        problem_df.to_csv(os.path.join(config['pred_dir'] + '/' + problem + '.csv'))
-
-        All_Results = np.vstack((All_Results, dic_position_results))
-
-    All_Results_df = pd.DataFrame(All_Results)
-    All_Results_df.to_csv(os.path.join(config['output_dir'], 'PatchMTSC_Results.csv'))
-    print(f"The results of {problem} have been saved:", os.path.join(config['output_dir'], 'PatchMTSC_Results.csv'))
+    run_experiment(config, device)

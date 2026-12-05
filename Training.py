@@ -1,7 +1,9 @@
+import csv
 import logging
 import torch
 import numpy as np
 from collections import OrderedDict
+from pathlib import Path
 import time
 from tqdm import tqdm
 from torch.utils.tensorboard import SummaryWriter
@@ -95,9 +97,12 @@ class SupervisedTrainer(BaseTrainer):
         batch_losses = []
         batch_predictions = []
         batch_targets = []
+        batch_indices = []
         total_samples = 0
-        for X, targets, _ in self.dataloader:
+        for X, targets, indices in self.dataloader:
             batch_targets.append(targets)
+            if keep_all:
+                batch_indices.append(indices)
             targets = targets.to(self.device, non_blocking=self.non_blocking)
             predictions = self.model(X.to(self.device, non_blocking=self.non_blocking))
             loss = self.loss_module(predictions, targets)  # (batch_size,) loss for each sample in the batch
@@ -111,7 +116,8 @@ class SupervisedTrainer(BaseTrainer):
 
         logits = torch.cat(batch_predictions, dim=0).cpu()
         probabilities = logits.softmax(dim=1)
-        predictions = probabilities.argmax(dim=1).numpy()
+        confidence, predicted_labels = probabilities.max(dim=1)
+        predictions = predicted_labels.numpy()
         targets = torch.cat(batch_targets, dim=0).reshape(-1).cpu().numpy()
         class_names = np.arange(logits.size(1))
 
@@ -120,6 +126,14 @@ class SupervisedTrainer(BaseTrainer):
         self.epoch_metrics['accuracy'] = metrics_dict['total_accuracy']  # same as average recall over all classes
         self.epoch_metrics['precision'] = metrics_dict['prec_avg']  # average precision over all classes
 
+        if keep_all:
+            sample_indices = torch.cat(batch_indices).tolist()
+            metrics_dict['predictions'] = [
+                {'sample_index': index, 'target': target, 'prediction': prediction, 'confidence': score}
+                for index, target, prediction, score in zip(
+                    sample_indices, targets.tolist(), predictions.tolist(), confidence.tolist(),
+                )
+            ]
 
         return self.epoch_metrics, metrics_dict
 
@@ -127,7 +141,7 @@ class SupervisedTrainer(BaseTrainer):
 def validate(val_evaluator, tensorboard_writer, epoch):
     """Evaluate the validation set and log its metrics."""
     with torch.no_grad():
-        aggr_metrics, _ = val_evaluator.evaluate(epoch, keep_all=True)
+        aggr_metrics, _ = val_evaluator.evaluate(epoch, keep_all=False)
     print_str = 'Validation Summary: '
     for k, v in aggr_metrics.items():
         tensorboard_writer.add_scalar('{}/val'.format(k), v, epoch)
@@ -137,27 +151,36 @@ def validate(val_evaluator, tensorboard_writer, epoch):
     return aggr_metrics
 
 
-def train_runner(config, model, trainer, val_evaluator, path):
+def train_runner(config, model, trainer, val_evaluator, path, *, results_dir=None):
     epochs = config['epochs']
     optimizer = config['optimizer']
-    start_epoch = 0
-    total_start_time = time.time()
-    tensorboard_writer = SummaryWriter('summary')
+    total_start_time = time.monotonic()
+    results_dir = Path(results_dir) if results_dir is not None else Path(path).parent
+    results_dir.mkdir(parents=True, exist_ok=True)
     save_best_model = utils.SaveBestModel(config['key_metric'])
+    history_path = results_dir / 'history.csv'
+    with history_path.open('w', encoding='utf-8', newline='') as stream, SummaryWriter(
+        log_dir=str(results_dir / 'tensorboard')
+    ) as tensorboard_writer:
+        history = csv.writer(stream)
+        history.writerow(('epoch', 'train_loss', 'val_loss', 'val_accuracy', 'val_precision'))
+        stream.flush()
+        for epoch in tqdm(range(1, epochs + 1), desc='Training Epoch', leave=False):
+            aggr_metrics_train = trainer.train_epoch(epoch)
+            aggr_metrics_val = validate(val_evaluator, tensorboard_writer, epoch)
+            history.writerow((epoch, aggr_metrics_train['loss'], aggr_metrics_val['loss'],
+                              aggr_metrics_val['accuracy'], aggr_metrics_val['precision']))
+            stream.flush()
+            save_best_model(aggr_metrics_val, epoch, model, optimizer, path)
 
-    for epoch in tqdm(range(start_epoch + 1, epochs + 1), desc='Training Epoch', leave=False):
+            print_str = 'Epoch {} Training Summary: '.format(epoch)
+            for k, v in aggr_metrics_train.items():
+                tensorboard_writer.add_scalar('{}/train'.format(k), v, epoch)
+                print_str += '{}: {:8f} | '.format(k, v)
+            logger.info(print_str)
 
-        aggr_metrics_train = trainer.train_epoch(epoch)  # dictionary of aggregate epoch metrics
-        aggr_metrics_val = validate(val_evaluator, tensorboard_writer, epoch)
-        save_best_model(aggr_metrics_val, epoch, model, optimizer, path)
-
-        print_str = 'Epoch {} Training Summary: '.format(epoch)
-        for k, v in aggr_metrics_train.items():
-            tensorboard_writer.add_scalar('{}/train'.format(k), v, epoch)
-            print_str += '{}: {:8f} | '.format(k, v)
-        logger.info(print_str)
-    total_runtime = time.time() - total_start_time
+    total_runtime = time.monotonic() - total_start_time
     logger.info("Train Time: {} hours, {} minutes, {} seconds\n".format(*utils.readable_time(total_runtime)))
-    tensorboard_writer.close()
     if save_best_model.best_score is None:
         raise RuntimeError(f'No valid validation checkpoint was saved for {path}')
+    return save_best_model.best_epoch, save_best_model.best_validation, total_runtime

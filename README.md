@@ -31,18 +31,25 @@ PatchMTSC applies sample-specific variable attention between the temporal and sp
 
 ## Patch scales
 
-PatchMTSC defaults to patch lengths `8 16` and strides `4 8`. Each token represents a position within the patch window, aggregated across sliding patches. After within-scale encoding, each token attends to tokens from the other scales in the same sample and convolution channel. Each receiving scale learns a residual coefficient initialized to 1. Each scale then runs through its own MPNN, which maps each token from `d_model_patch` to twice that width. The model aligns the results to the longest patch window, fuses them with learned scale weights and average-pools for classification. The scale weights start equal and sum to one. Short series use proportionally smaller windows.
+PatchMTSC defaults to patch lengths `8 16` and strides `4 8`. Each token represents a position within the patch window, aggregated across sliding patches. After within-scale encoding, each token attends to tokens from the other scales in the same sample and convolution channel. Each receiving scale learns a residual coefficient initialized to 1. Each scale then runs through its own MPNN, which maps each token from `d_model_patch` to twice that width. The model aligns the results to the longest patch window, fuses them with learned scale weights and applies residual attention pooling for classification. The scale weights start equal and sum to one. Short series use proportionally smaller windows.
 
 Use `python main.py --patch_len 8 16 32 --stride 4 8 16` to specify scales and strides. Use `python main.py --patch_len 8 --stride 4` for a single scale.
 Use `--mpnn_mode per_scale_single` (default) for one MPNN per scale or `--mpnn_mode per_scale` for the original pair per scale. Use `--mpnn_mode shared` to share a pair across scales before fusion, or `--mpnn_mode unified` to run a pair after token fusion. In single-scale runs, the pair-based modes use the original per-scale pair. Use `--patch_fusion token_dynamic` for token-dependent weights or `--patch_fusion pooled` for scale weighting after graph processing and pooling. With pooled fusion, `unified` uses per-scale MPNNs. Use the MPNN mode and fusion mode recorded with the checkpoint when loading previous weights. Use `--patch_interaction independent` for checkpoints trained with independent scale encoders.
 
-Each single MPNN defaults to `--mpnn_graph local_global`. The local graph connects adjacent patch positions and the global graph connects all other positions in the same scale. They use the same similarity scores and normalize across their neighbors separately. A learned weight per scale starts at an equal mix. The fused graph preserves the self edge and the total neighbor weight determined by `--weight_decay`, then runs one message-passing step. Use `--mpnn_graph distance` to train with the original distance graph or to load earlier single-MPNN checkpoints. Pair-based MPNN modes use the distance graph.
+Each single MPNN defaults to `--mpnn_graph global`. The global graph selects the highest-similarity non-self neighbors per node from the whole scale. `--mpnn_global_topk` sets the limit and defaults to `3`. Each node keeps its self edge, and `--weight_decay` controls the total weight assigned to its neighbors. A decay of `0` leaves only self edges.
+
+Use `--mpnn_graph local_global` to fuse adjacent positions with the global graph through a learned weight or to load earlier local/global checkpoints. Use `--mpnn_global_topk 0` for dense global neighbors in either mode. Saved configurations without a top-k value use the dense graph when loaded directly. Use `--mpnn_graph distance` for the original distance graph. Pair-based MPNN modes use the distance graph.
 
 Each PatchMTSC Transformer branch uses a Conv-FFN. A depthwise convolution mixes neighboring token positions in the expanded hidden features before ReLU. The CLI defaults to a kernel size of `7`. Set it with `python main.py --ffn_kernel_size 5`. A Conv-FFN checkpoint uses the kernel size it was trained with. Checkpoints from before Conv-FFN initialize the convolution to the identity.
 
-## Checkpoint selection
+## Experiment results
 
-`--key_metric loss` (default) selects the lowest validation loss. `--key_metric accuracy` selects the highest validation accuracy and breaks ties using lower validation loss. Exact ties keep the earlier epoch. Testing loads the selected weights from `checkpoints/<dataset>/model_best.pth` in the run directory.
+Run `python main.py --single_dataset ERing --run_name decay-0` to label an experiment. By default, single-dataset runs are stored under `Results/<archive>/<dataset>/<run>/`. Batch runs are stored under `Results/<archive>/batch/<run>/` with each dataset's files under `datasets/<dataset>/`. Run names include a timestamp, seed, optional label and unique suffix. Set `--output_dir` to use a different results root.
+
+- `configuration.json` records the run arguments. `summary.csv` records one row per completed dataset and is updated after each dataset finishes.
+- `metrics.json` records the selected epoch, validation and test metrics, split sizes and training time. `history.csv` records training loss and validation metrics for every epoch.
+- `predictions.csv` stores test labels, predicted labels and confidence by zero-based test sample index. `tensorboard/` contains the training and validation events.
+- `checkpoints/model_best.pth` contains the weights used for testing. `--key_metric accuracy` (default) selects the highest validation accuracy and breaks ties using lower validation loss. `--key_metric loss` selects the lowest validation loss. Exact ties keep the earlier epoch.
 
 ## Credits
 

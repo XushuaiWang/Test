@@ -1,20 +1,12 @@
 import torch
-import numpy as np
 from torch import nn
-from torch import Tensor
 import torch.nn.functional as F
 from Models.AbsolutePositionalEncoding import tAPE, AbsolutePositionalEncoding, LearnablePositionalEncoding
 from Models.Attention import Attention, Attention_Rel_Scl, Attention_Rel_Vec
-from Models.RevIN import RevIN
 
 
 def count_parameters(model):
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
-
-
-class Permute(nn.Module):
-    def forward(self, x):
-        return x.permute(1, 0, 2)
 
 
 def model_factory(config):
@@ -26,42 +18,6 @@ def model_factory(config):
         model = PatchMTSC(config, num_classes=config['num_labels'])
 
     return model
-
-
-class Flatten_Head(nn.Module):
-    def __init__(self, individual, n_vars, nf, target_window, head_dropout=0):
-        super().__init__()
-
-        self.individual = individual
-        self.n_vars = n_vars
-
-        if self.individual:
-            self.linears = nn.ModuleList()
-            self.dropouts = nn.ModuleList()
-            self.flattens = nn.ModuleList()
-            for i in range(self.n_vars):
-                self.flattens.append(nn.Flatten(start_dim=-2))
-                self.linears.append(nn.Linear(nf, target_window))
-                self.dropouts.append(nn.Dropout(head_dropout))
-        else:
-            self.flatten = nn.Flatten(start_dim=-2)
-            self.linear = nn.Linear(nf, target_window)
-            self.dropout = nn.Dropout(head_dropout)
-
-    def forward(self, x):  # x: [bs x nvars x d_model x patch_num]
-        if self.individual:
-            x_out = []
-            for i in range(self.n_vars):
-                z = self.flattens[i](x[:, i, :, :])  # z: [bs x d_model * patch_num]
-                z = self.linears[i](z)  # z: [bs x target_window]
-                z = self.dropouts[i](z)
-                x_out.append(z)
-            x = torch.stack(x_out, dim=1)  # x: [bs x nvars x target_window]
-        else:
-            x = self.flatten(x)
-            x = self.linear(x)
-            x = self.dropout(x)
-        return x
 
 
 class Transformer(nn.Module):
@@ -118,8 +74,6 @@ class Transformer(nn.Module):
         out = self.gap(out)
         out = self.flatten(out)
         out = self.out(out)
-        # out = out.permute(1, 0, 2)
-        # out = self.out(out[-1])
 
         return out
 
@@ -258,14 +212,15 @@ class PatchScaleEncoder(nn.Module):
         if with_mpnn:
             output_dim = 2 * patch_dim if single_mpnn else patch_dim
             graph = GraphConvpoolMPNN_block_v6(
-                patch_dim, output_dim, 9, 9, patch_len, decay=config['weight_decay'], graph_mode=graph_mode,
+                patch_dim, output_dim, patch_len, decay=config['weight_decay'], graph_mode=graph_mode,
+                global_top_k=config.get('mpnn_global_topk', 0),
             )
             if single_mpnn:
                 self.single_mpnn = graph
             else:
                 self.MPNN1 = graph
                 self.MPNN2 = GraphConvpoolMPNN_block_v6(
-                    patch_dim, patch_dim, 9, 9, patch_len, decay=config['weight_decay'],
+                    patch_dim, patch_dim, patch_len, decay=config['weight_decay'],
                 )
             if with_pool:
                 self.pap = ResidualAttentionPooling(output_dim, config['pap_dropout'])
@@ -442,7 +397,7 @@ class PatchMTSC(nn.Module):
         self.mpnn_mode = mpnn_mode if use_fused_mpnn or use_shared_mpnn or use_single_mpnn else 'per_scale'
         # Earlier configurations used distance decay on a single graph.
         graph_mode = config.get('mpnn_graph', 'distance')
-        if graph_mode not in ('distance', 'local_global'):
+        if graph_mode not in ('distance', 'local_global', 'global'):
             raise ValueError(f'Unsupported MPNN graph mode: {graph_mode}')
         self.mpnn_graph = graph_mode if use_single_mpnn else 'distance'
         self.scale_encoders = nn.ModuleList(
@@ -476,7 +431,7 @@ class PatchMTSC(nn.Module):
             self.token_pool = ResidualAttentionPooling(2 * patch_dim, config['pap_dropout'])
         if use_fused_mpnn or use_shared_mpnn:
             graphs = nn.ModuleList(
-                GraphConvpoolMPNN_block_v6(patch_dim, patch_dim, 9, 9, target_length,
+                GraphConvpoolMPNN_block_v6(patch_dim, patch_dim, target_length,
                                            decay=config['weight_decay'])
                 for _ in range(2)
             )
@@ -571,8 +526,13 @@ class PatchMTSC(nn.Module):
             error_msgs.append(f'Load this checkpoint with --mpnn_mode {checkpoint_mpnn}.')
             return
         if checkpoint_mpnn == 'per_scale_single':
-            gate_key = prefix + 'scale_encoders.0.single_mpnn.graph_construction.global_logit'
-            checkpoint_graph = 'local_global' if gate_key in state_dict else 'distance'
+            graph_prefix = prefix + 'scale_encoders.0.single_mpnn.graph_construction.'
+            if graph_prefix + 'global_only' in state_dict:
+                checkpoint_graph = 'global'
+            elif graph_prefix + 'global_logit' in state_dict:
+                checkpoint_graph = 'local_global'
+            else:
+                checkpoint_graph = 'distance'
             if checkpoint_graph != self.mpnn_graph:
                 error_msgs.append(f'Load this checkpoint with --mpnn_graph {checkpoint_graph}.')
                 return
@@ -697,9 +657,20 @@ class Dot_Graph_Construction_weights(nn.Module):
 
 
 class LocalGlobalGraph(Dot_Graph_Construction_weights):
-    def __init__(self, input_dim):
+    def __init__(self, input_dim, *, global_top_k=0, include_local=True):
         super().__init__(input_dim)
-        self.global_logit = nn.Parameter(torch.zeros(()))
+        if global_top_k < 0:
+            raise ValueError('Global graph top-k must be nonnegative.')
+        self.global_top_k = global_top_k
+        self.global_logit = None
+        if include_local:
+            self.global_logit = nn.Parameter(torch.zeros(()))
+        else:
+            # Distinguish global-only checkpoints from distance graphs with the same projection weights.
+            self.register_buffer('global_only', torch.tensor(True))
+
+    def extra_repr(self):
+        return f'global_top_k={self.global_top_k}, include_local={self.global_logit is not None}'
 
     def forward(self, node_features, distance_weights):
         num_nodes = node_features.size(1)
@@ -707,73 +678,60 @@ class LocalGlobalGraph(Dot_Graph_Construction_weights):
             return torch.ones_like(node_features[..., :1])
 
         positions = torch.arange(num_nodes, device=node_features.device)
-        offsets = (positions[:, None] - positions[None, :]).abs()
-        self_edges = offsets == 0
+        self_edges = positions[:, None] == positions[None, :]
         scores = F.leaky_relu(self.edge_scores(node_features)).masked_fill(self_edges, float('-inf'))
         global_neighbors = scores.softmax(dim=-1)
-        local_neighbors = scores.masked_fill(offsets > 1, float('-inf')).softmax(dim=-1)
 
-        # Redistribute the original neighbor weight without changing its total or the self edge.
+        # Compute the original neighbor budget before restricting the global edges.
         neighbor_mass = (global_neighbors * distance_weights).sum(dim=-1, keepdim=True)
-        global_weight = self.global_logit.sigmoid().to(local_neighbors.dtype)
-        neighbors = torch.lerp(local_neighbors, global_neighbors, global_weight)
+        if 0 < self.global_top_k < num_nodes - 1:
+            selected_scores, selected_nodes = scores.topk(self.global_top_k, dim=-1, sorted=False)
+            selected_weights = selected_scores.softmax(dim=-1)
+            global_neighbors = torch.zeros_like(scores).scatter(-1, selected_nodes, selected_weights)
+
+        neighbors = global_neighbors
+        if self.global_logit is not None:
+            offsets = (positions[:, None] - positions[None, :]).abs()
+            local_neighbors = scores.masked_fill(offsets > 1, float('-inf')).softmax(dim=-1)
+            global_weight = self.global_logit.sigmoid().to(local_neighbors.dtype)
+            neighbors = torch.lerp(local_neighbors, global_neighbors, global_weight)
         return self_edges + neighbor_mass * neighbors
 
 
-def Mask_Matrix(num_node, time_length, decay_rate):
-    positions = torch.arange(time_length)
+def Mask_Matrix(num_nodes, decay_rate):
+    positions = torch.arange(num_nodes)
     distances = (positions[:, None] - positions[None, :]).abs()
     return torch.pow(float(decay_rate), distances)
 
+
 class MPNN_mk_v2(nn.Module):
-    def __init__(self, input_dimension, outpuut_dinmension, k):
-        super(MPNN_mk_v2, self).__init__()
-        self.way_multi_field = 'sum'
-        self.k = k
-        theta = []
-        for kk in range(self.k):
-            theta.append(nn.Linear(input_dimension, outpuut_dinmension))
-        self.theta = nn.ModuleList(theta)
-        self.bn1 = nn.GroupNorm(4, outpuut_dinmension)
+    def __init__(self, input_dim, output_dim):
+        super().__init__()
+        # Retain the theta.0 parameter keys used by existing checkpoints.
+        self.theta = nn.ModuleList([nn.Linear(input_dim, output_dim)])
+        self.bn1 = nn.GroupNorm(4, output_dim)
 
-    def forward(self, X, A):
-        GCN_output_ = []
-        for kk in range(self.k):
-            if kk == 0:
-                A_ = A
-            else:
-                A_ = torch.bmm(A_,A)
-            out_k = self.theta[kk](torch.bmm(A_,X))
-            GCN_output_.append(out_k)
-
-        if self.way_multi_field == 'cat':
-            GCN_output_ = torch.cat(GCN_output_, -1)
-
-        elif self.way_multi_field == 'sum':
-            GCN_output_ = sum(GCN_output_)
-
-        GCN_output_ = torch.transpose(GCN_output_, -1, -2)
-        GCN_output_ = self.bn1(GCN_output_)
-        GCN_output_ = torch.transpose(GCN_output_, -1, -2)
-
-        return F.leaky_relu(GCN_output_)
+    def forward(self, node_features, adjacency):
+        messages = self.theta[0](torch.bmm(adjacency, node_features))
+        normalized = self.bn1(messages.transpose(-1, -2)).transpose(-1, -2)
+        return F.leaky_relu(normalized)
 
 
 class GraphConvpoolMPNN_block_v6(nn.Module):
-    def __init__(self, input_dim, output_dim, num_sensors, time_length, time_window_size, decay, *,
-                 graph_mode='distance'):
+    def __init__(self, input_dim, output_dim, time_window_size, decay, *,
+                 graph_mode='distance', global_top_k=0):
         super(GraphConvpoolMPNN_block_v6, self).__init__()
         self.time_window_size = time_window_size
-        self.output_dim = output_dim
 
-        graph_constructor = LocalGlobalGraph if graph_mode == 'local_global' else Dot_Graph_Construction_weights
-        self.graph_construction = graph_constructor(input_dim)
+        self.graph_construction = (
+            LocalGlobalGraph(input_dim, global_top_k=global_top_k, include_local=graph_mode == 'local_global')
+            if graph_mode in ('global', 'local_global') else Dot_Graph_Construction_weights(input_dim)
+        )
         self.BN = nn.GroupNorm(4, input_dim)
 
-        self.MPNN = MPNN_mk_v2(input_dim, output_dim, k=1)
+        self.MPNN = MPNN_mk_v2(input_dim, output_dim)
 
-        self.register_buffer('pre_relation', Mask_Matrix(num_sensors, time_window_size, decay), persistent=False)
-
+        self.register_buffer('pre_relation', Mask_Matrix(time_window_size, decay), persistent=False)
 
     def forward(self, x):
         num_nodes = x.size(1)
@@ -781,14 +739,9 @@ class GraphConvpoolMPNN_block_v6(nn.Module):
             raise ValueError(f'MPNN supports up to {self.time_window_size} nodes, received {num_nodes}.')
         # The leading submatrix gives the same relative-distance weights for a shorter scale.
         distance_weights = self.pre_relation[:num_nodes, :num_nodes]
-        A_input = self.graph_construction(x, distance_weights)
-
-        input_con_ = torch.transpose(x, -1, -2)
-        input_con_ = self.BN(input_con_)
-        input_con_ = torch.transpose(input_con_, -1, -2)
-        X_output = self.MPNN(input_con_, A_input)
-
-        return X_output
+        adjacency = self.graph_construction(x, distance_weights)
+        normalized = self.BN(x.transpose(-1, -2)).transpose(-1, -2)
+        return self.MPNN(normalized, adjacency)
 
 
 class ResidualAttentionPooling(nn.Module):

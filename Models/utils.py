@@ -65,6 +65,8 @@ class SaveBestModel:
             raise ValueError(f'Unsupported checkpoint metric: {key_metric}')
         self.key_metric = key_metric
         self.best_score = None
+        self.best_epoch = None
+        self.best_validation = None
 
     def __call__(self, metrics, epoch, model, optimizer, path):
         loss = float(metrics['loss'])
@@ -79,6 +81,8 @@ class SaveBestModel:
         validation = {'accuracy': accuracy, 'loss': loss}
         save_model(path, epoch, model, optimizer, key_metric=self.key_metric, validation_metrics=validation)
         self.best_score = score
+        self.best_epoch = epoch
+        self.best_validation = validation
         logger.info('Saved best checkpoint at epoch %d (%s=%g)', epoch, self.key_metric, validation[self.key_metric])
 
 

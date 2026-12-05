@@ -1,11 +1,14 @@
-import os
+import csv
 import json
-import torch
-import numpy as np
 import logging
+import os
+import re
 from datetime import datetime
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
+
+import numpy as np
+import torch
 from torch.utils.data import Dataset
 
 from Dataset import load_segment_data, load_UEA_data, uea_archive
@@ -15,48 +18,42 @@ logger = logging.getLogger(__name__)
 
 
 def Setup(args):
-    """
-        Input:
-            args: arguments object from argparse
-        Returns:
-            config: configuration dictionary
-    """
-    config = args.__dict__  # configuration dictionary
-    # Create output directory
-    initial_timestamp = datetime.now()
-    run_root = Path(config['output_dir']) / config['data_path']
+    config = vars(args).copy()
+    archive = Path(config['data_path']).name
+    group = 'batch' if config['runs_number'] else config['single_dataset']
+    if not group or Path(group).name != group or group == '..':
+        raise ValueError(f'Invalid dataset name: {group!r}')
+    run_root = Path(config['output_dir']) / archive / group
     run_root.mkdir(parents=True, exist_ok=True)
-    output_dir = mkdtemp(prefix=initial_timestamp.strftime("%Y-%m-%d_%H-%M_"), dir=run_root)
-    config['output_dir'] = output_dir
-    config['save_dir'] = os.path.join(output_dir, 'checkpoints')
-    config['pred_dir'] = os.path.join(output_dir, 'predictions')
-    config['tensorboard_dir'] = os.path.join(output_dir, 'tb_summaries')
-    create_dirs([config['save_dir'], config['pred_dir'], config['tensorboard_dir']])
-
-    # Save configuration as a (pretty) json file
-    with open(os.path.join(output_dir, 'configuration.json'), 'w') as fp:
-        json.dump(config, fp, indent=4, sort_keys=True)
-
-    logger.info("Stored configuration file in '{}' as a configuration.json".format(output_dir))
-
+    timestamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+    label = re.sub(r'[^\w.-]+', '-', config.get('run_name') or '').strip('._-')[:40]
+    prefix = f'{timestamp}_seed-{config["seed"]}_'
+    if label:
+        prefix += f'{label}_'
+    run_dir = Path(mkdtemp(prefix=prefix, dir=run_root))
+    config['output_dir'] = str(run_dir)
+    write_json(run_dir / 'configuration.json', config)
+    logger.info('Experiment directory: %s', run_dir)
     return config
 
 
-def create_dirs(dirs):
-    """
-    Input:
-        dirs: a list of directories to create, in case these directories are not found
-    Returns:
-        exit_code: 0 if success, -1 if failure
-    """
-    try:
-        for dir_ in dirs:
-            if not os.path.exists(dir_):
-                os.makedirs(dir_)
-        return 0
-    except Exception as err:
-        print("Creating directories error: {0}".format(err))
-        exit(-1)
+def write_json(path, data):
+    with TemporaryDirectory(dir=path.parent) as staging:
+        temporary_path = Path(staging) / path.name
+        with temporary_path.open('w', encoding='utf-8') as stream:
+            json.dump(data, stream, indent=4, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            stream.write('\n')
+        temporary_path.replace(path)
+
+
+def write_csv(path, columns, rows):
+    with TemporaryDirectory(dir=path.parent) as staging:
+        temporary_path = Path(staging) / path.name
+        with temporary_path.open('w', encoding='utf-8', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
+        temporary_path.replace(path)
 
 
 def _select_device(requested, gpu):
