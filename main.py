@@ -30,7 +30,7 @@ parser = argparse.ArgumentParser(description='Train and evaluate PatchMTSC.')
 data = parser.add_argument_group('Data and output')
 data.add_argument('--data_path', default='Dataset/UEA/', choices=('Dataset/UEA/', 'Dataset/Segmentation/'),
                   help='Dataset archive')
-data.add_argument('--single_dataset', default='ERing', help='Dataset to train in single-dataset mode')
+data.add_argument('--single_dataset', default='Libras', help='Dataset to train in single-dataset mode')
 data.add_argument('--runs_number', type=bool, default=False, help='Pass True to run all datasets')
 data.add_argument('--Norm', type=parse_normalization, default=False, help='Normalize UEA data (True or False)')
 data.add_argument('--val_ratio', type=float, default=0.2, help='Validation fraction when preprocessing UEA data')
@@ -64,13 +64,15 @@ model_args.add_argument('--patch_fusion', choices=('learned_weighted', 'token_dy
 model_args.add_argument('--mpnn_mode', choices=('per_scale_single', 'per_scale', 'shared', 'unified'),
                         default='per_scale_single',
                         help='Use one MPNN per scale or select how to arrange a pair of MPNNs')
+model_args.add_argument('--mpnn_graph', choices=('local_global', 'distance'), default='local_global',
+                        help='Fuse local and global neighbors or use the original distance graph in single MPNNs')
 model_args.add_argument('--weight_decay', type=float, default=0.5, help='Graph distance decay setting')
 model_args.add_argument('--dropout', type=float, default=0.5, help='Attention and feed-forward dropout')
 model_args.add_argument('--pap_dropout', type=float, default=0.0, help='Patch average pooling dropout')
 
 training = parser.add_argument_group('Training')
 training.add_argument('--epochs', type=int, default=100, help='Number of training epochs')
-training.add_argument('--batch_size', type=int, default=16, help='Batch size')
+training.add_argument('--batch_size', type=int, default=64, help='Batch size')
 training.add_argument('--lr', type=float, default=1e-3, help='Learning rate')
 training.add_argument('--key_metric', choices=('accuracy', 'loss'), default='loss',
                       help='Validation metric used to select the best checkpoint')

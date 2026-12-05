@@ -212,7 +212,8 @@ class DepthwiseConvReLU(nn.Module):
 
 
 class PatchScaleEncoder(nn.Module):
-    def __init__(self, config, seq_len, patch_len, stride, *, with_mpnn=True, single_mpnn=False):
+    def __init__(self, config, seq_len, patch_len, stride, *, with_mpnn=True, single_mpnn=False,
+                 graph_mode='distance'):
         super().__init__()
         self.patch_len = patch_len
         self.stride = stride
@@ -257,7 +258,7 @@ class PatchScaleEncoder(nn.Module):
         if with_mpnn:
             output_dim = 2 * patch_dim if single_mpnn else patch_dim
             graph = GraphConvpoolMPNN_block_v6(
-                patch_dim, output_dim, 9, 9, patch_len, decay=config['weight_decay'],
+                patch_dim, output_dim, 9, 9, patch_len, decay=config['weight_decay'], graph_mode=graph_mode,
             )
             if single_mpnn:
                 self.single_mpnn = graph
@@ -406,9 +407,15 @@ class PatchMTSC(nn.Module):
         use_shared_mpnn = mpnn_mode == 'shared' and self.fusion_mode is not None
         use_single_mpnn = mpnn_mode == 'per_scale_single'
         self.mpnn_mode = mpnn_mode if use_fused_mpnn or use_shared_mpnn or use_single_mpnn else 'per_scale'
+        # Earlier configurations used distance decay on a single graph.
+        graph_mode = config.get('mpnn_graph', 'distance')
+        if graph_mode not in ('distance', 'local_global'):
+            raise ValueError(f'Unsupported MPNN graph mode: {graph_mode}')
+        self.mpnn_graph = graph_mode if use_single_mpnn else 'distance'
         self.scale_encoders = nn.ModuleList(
             PatchScaleEncoder(config, seq_len, patch_len, stride,
-                              with_mpnn=not (use_fused_mpnn or use_shared_mpnn), single_mpnn=use_single_mpnn)
+                              with_mpnn=not (use_fused_mpnn or use_shared_mpnn),
+                              single_mpnn=use_single_mpnn, graph_mode=self.mpnn_graph)
             for patch_len, stride in scales
         )
         self.cross_scale = None
@@ -523,6 +530,12 @@ class PatchMTSC(nn.Module):
         if checkpoint_mpnn is not None and checkpoint_mpnn != self.mpnn_mode:
             error_msgs.append(f'Load this checkpoint with --mpnn_mode {checkpoint_mpnn}.')
             return
+        if checkpoint_mpnn == 'per_scale_single':
+            gate_key = prefix + 'scale_encoders.0.single_mpnn.graph_construction.global_logit'
+            checkpoint_graph = 'local_global' if gate_key in state_dict else 'distance'
+            if checkpoint_graph != self.mpnn_graph:
+                error_msgs.append(f'Load this checkpoint with --mpnn_graph {checkpoint_graph}.')
+                return
         if legacy_single_scale:
             for name in self.scale_encoders[0].state_dict():
                 old_key = prefix + name
@@ -631,25 +644,41 @@ class Dot_Graph_Construction_weights(nn.Module):
         super().__init__()
         self.mapping = nn.Linear(input_dim, input_dim)
 
-    def forward(self, node_features):
-        node_features = self.mapping(node_features)
-        # node_features = F.leaky_relu(node_features)
+    def edge_scores(self, node_features):
+        projected = self.mapping(node_features)
+        return torch.bmm(projected, projected.transpose(1, 2))
+
+    def forward(self, node_features, distance_weights=None):
+        scores = self.edge_scores(node_features)
+        identity = torch.eye(scores.size(1), device=scores.device)
+        neighbors = F.leaky_relu(scores - identity * 1e8).softmax(dim=-1)
+        adjacency = neighbors + identity
+        return adjacency if distance_weights is None else adjacency * distance_weights
+
+
+class LocalGlobalGraph(Dot_Graph_Construction_weights):
+    def __init__(self, input_dim):
+        super().__init__(input_dim)
+        self.global_logit = nn.Parameter(torch.zeros(()))
+
+    def forward(self, node_features, distance_weights):
         num_nodes = node_features.size(1)
+        if num_nodes == 1:
+            return torch.ones_like(node_features[..., :1])
 
-        node_features_1 = torch.transpose(node_features, 1, 2)
+        positions = torch.arange(num_nodes, device=node_features.device)
+        offsets = (positions[:, None] - positions[None, :]).abs()
+        self_edges = offsets == 0
+        scores = F.leaky_relu(self.edge_scores(node_features)).masked_fill(self_edges, float('-inf'))
+        global_neighbors = scores.softmax(dim=-1)
+        local_neighbors = scores.masked_fill(offsets > 1, float('-inf')).softmax(dim=-1)
 
-        Adj = torch.bmm(node_features, node_features_1)
+        # Redistribute the original neighbor weight without changing its total or the self edge.
+        neighbor_mass = (global_neighbors * distance_weights).sum(dim=-1, keepdim=True)
+        global_weight = self.global_logit.sigmoid().to(local_neighbors.dtype)
+        neighbors = torch.lerp(local_neighbors, global_neighbors, global_weight)
+        return self_edges + neighbor_mass * neighbors
 
-        eyes_like = torch.eye(num_nodes, device=Adj.device)
-        eyes_like_inf = eyes_like * 1e8
-        Adj = F.leaky_relu(Adj - eyes_like_inf)
-        Adj = F.softmax(Adj, dim=-1)
-        # print(Adj[0])
-        Adj = Adj + eyes_like
-        # print(Adj[0])
-        # if prior:
-
-        return Adj
 
 def Mask_Matrix(num_node, time_length, decay_rate):
     positions = torch.arange(time_length)
@@ -691,12 +720,14 @@ class MPNN_mk_v2(nn.Module):
 
 
 class GraphConvpoolMPNN_block_v6(nn.Module):
-    def __init__(self, input_dim, output_dim, num_sensors, time_length, time_window_size, decay):
+    def __init__(self, input_dim, output_dim, num_sensors, time_length, time_window_size, decay, *,
+                 graph_mode='distance'):
         super(GraphConvpoolMPNN_block_v6, self).__init__()
         self.time_window_size = time_window_size
         self.output_dim = output_dim
 
-        self.graph_construction = Dot_Graph_Construction_weights(input_dim)
+        graph_constructor = LocalGlobalGraph if graph_mode == 'local_global' else Dot_Graph_Construction_weights
+        self.graph_construction = graph_constructor(input_dim)
         self.BN = nn.GroupNorm(4, input_dim)
 
         self.MPNN = MPNN_mk_v2(input_dim, output_dim, k=1)
@@ -710,8 +741,7 @@ class GraphConvpoolMPNN_block_v6(nn.Module):
             raise ValueError(f'MPNN supports up to {self.time_window_size} nodes, received {num_nodes}.')
         # The leading submatrix gives the same relative-distance weights for a shorter scale.
         distance_weights = self.pre_relation[:num_nodes, :num_nodes]
-        A_input = self.graph_construction(x)
-        A_input = A_input * distance_weights
+        A_input = self.graph_construction(x, distance_weights)
 
         input_con_ = torch.transpose(x, -1, -2)
         input_con_ = self.BN(input_con_)
