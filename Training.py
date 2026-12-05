@@ -18,7 +18,9 @@ class BaseTrainer(object):
 
         self.model = model
         self.dataloader = dataloader
-        self.device = device
+        self.device = torch.device(device)
+        # CUDA loaders use pinned memory. Keep MPS uploads blocking for pageable batches.
+        self.non_blocking = self.device.type == 'cuda'
         self.optimizer = optimizer
         self.loss_module = loss_module
         self.l2_reg = l2_reg
@@ -52,12 +54,12 @@ class SupervisedTrainer(BaseTrainer):
 
         self.model = self.model.train()
 
-        epoch_loss = 0  # total loss of epoch
+        batch_losses = []
         total_samples = 0  # total samples in epoch
 
         for X, targets, _ in self.dataloader:
-            targets = targets.to(self.device)
-            predictions = self.model(X.to(self.device))
+            targets = targets.to(self.device, non_blocking=self.non_blocking)
+            predictions = self.model(X.to(self.device, non_blocking=self.non_blocking))
 
             loss = self.loss_module(predictions, targets)  # (batch_size,) loss for each sample in the batch
             batch_loss = torch.sum(loss)
@@ -76,51 +78,42 @@ class SupervisedTrainer(BaseTrainer):
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=4.0)
             self.optimizer.step()
 
-            with torch.no_grad():
-                total_samples += len(loss)
-                epoch_loss += batch_loss.item()  # add total loss of batch
+            total_samples += len(loss)
+            batch_losses.append(batch_loss.detach())
 
-        epoch_loss = epoch_loss / total_samples  # average loss per sample for whole epoch
+        # Transfer the scalar batch sums together and retain the host-side loss reduction.
+        epoch_loss = sum(torch.stack(batch_losses).cpu().tolist()) / total_samples
         self.epoch_metrics['epoch'] = epoch_num
         self.epoch_metrics['loss'] = epoch_loss
         return self.epoch_metrics
 
+    @torch.no_grad()
     def evaluate(self, epoch_num=None, keep_all=True):
 
         self.model = self.model.eval()
 
-        epoch_loss = 0  # total loss of epoch
-        total_samples = 0  # total samples in epoch
-
-        per_batch = {'targets': [], 'predictions': [], 'metrics': [], 'IDs': []}
-        for X, targets, IDs in self.dataloader:
-            targets = targets.to(self.device)
-            predictions = self.model(X.to(self.device))
+        batch_losses = []
+        batch_predictions = []
+        batch_targets = []
+        total_samples = 0
+        for X, targets, _ in self.dataloader:
+            batch_targets.append(targets)
+            targets = targets.to(self.device, non_blocking=self.non_blocking)
+            predictions = self.model(X.to(self.device, non_blocking=self.non_blocking))
             loss = self.loss_module(predictions, targets)  # (batch_size,) loss for each sample in the batch
-            batch_loss = torch.sum(loss).cpu().item()
-
-            per_batch['targets'].append(targets.cpu().numpy())
-            predictions = predictions.detach()
-            per_batch['predictions'].append(predictions.cpu().numpy())
-            loss = loss.detach()
-            per_batch['metrics'].append([loss.cpu().numpy()])
-            per_batch['IDs'].append(IDs)
-
+            batch_losses.append(loss.sum())
+            batch_predictions.append(predictions)
             total_samples += len(loss)
-            epoch_loss += batch_loss  # add total loss of batch
 
-        epoch_loss = epoch_loss / total_samples  # average loss per element for whole epoch
+        epoch_loss = sum(torch.stack(batch_losses).cpu().tolist()) / total_samples
         self.epoch_metrics['epoch'] = epoch_num
         self.epoch_metrics['loss'] = epoch_loss
 
-        predictions = torch.from_numpy(np.concatenate(per_batch['predictions'], axis=0))
-        score_list = predictions.cpu().numpy()
-
-        probs = torch.nn.functional.softmax(predictions,dim=1)  # (total_samples, num_classes) est. prob. for each class and sample
-        predictions = torch.argmax(probs, dim=1).cpu().numpy()  # (total_samples,) int class index for each sample
-        probs = probs.cpu().numpy()
-        targets = np.concatenate(per_batch['targets'], axis=0).flatten()
-        class_names = np.arange(probs.shape[1])  # TODO: temporary until I decide how to pass class names #[0 1 2 3]
+        logits = torch.cat(batch_predictions, dim=0).cpu()
+        probabilities = logits.softmax(dim=1)
+        predictions = probabilities.argmax(dim=1).numpy()
+        targets = torch.cat(batch_targets, dim=0).reshape(-1).cpu().numpy()
+        class_names = np.arange(logits.size(1))
 
         metrics_dict = self.analyzer.analyze_classification(predictions, targets, class_names)
 

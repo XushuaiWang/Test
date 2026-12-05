@@ -272,7 +272,11 @@ class PatchScaleEncoder(nn.Module):
     def encode_tokens(self, x):
         patches = self.padding_patch_layer(x).unfold(-1, self.patch_len, self.stride)
         # Project across patches at each position within the window.
-        tokens = self.W_P(patches.flatten(0, 1).transpose(1, 2))
+        patch_positions = patches.flatten(0, 1).transpose(1, 2)
+        if x.device.type == 'mps':
+            # MPS linear projection needs a materialized tensor for overlapping windows.
+            patch_positions = patch_positions.contiguous()
+        tokens = self.W_P(patch_positions)
         attention = self.LayerNorm(tokens + self.attention_layer(self.Fix_Position(tokens)))
         return self.LayerNorm2(attention + self.FeedForward(attention))
 

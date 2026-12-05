@@ -13,13 +13,19 @@ Downloads are stored under `Dataset/UEA/Multivariate_ts/` by default. You can al
 
 UEA caches record `--Norm` and `--val_ratio`. Changing either option or opening a cache without these settings rebuilds it from the original `.ts` files.
 
+## Training devices
+
+The default `--device auto` selects CUDA, then Apple MPS, then CPU. On Apple silicon, install an arm64 PyTorch build with MPS support and run `python main.py --device mps` to explicitly use the GPU. Use `--device cpu` or `--gpu -1` in auto mode for CPU training. With CUDA, `--gpu` selects the device index.
+
+`--cpu_threads 0` keeps PyTorch's default CPU thread count. To set it explicitly, run `python main.py --device cpu --cpu_threads 4`.
+
 ## Variable fusion
 
 PatchMTSC applies sample-specific variable attention between the temporal and spatial convolutions by default (`--variable_fusion dynamic`). Time-averaged features determine one attention matrix per sample. It mixes the full temporal features across variables through a residual connection with a learnable coefficient initialized to 0.01. Single-variable inputs bypass this step. Use `--variable_fusion none` for the baseline and for checkpoints trained before variable fusion was added.
 
 ## Patch scales
 
-PatchMTSC defaults to patch lengths `8 16` and strides `4 8`. Each token represents a position within the patch window, aggregated across sliding patches. After within-scale encoding, each token attends to tokens from the other scales in the same sample and convolution channel. Each receiving scale learns a residual coefficient initialized to 1. Each scale then runs through its own MPNN, which maps each token from `d_model_patch` to twice that width. The model aligns the results to the longest patch window, fuses them with learned scale weights and average-pools for classification. The scale weights start equal and sum to one. Short series use proportionally smaller windows.
+PatchMTSC defaults to patch lengths `8 16 32` and strides `4 8 16`. Each token represents a position within the patch window, aggregated across sliding patches. After within-scale encoding, each token attends to tokens from the other scales in the same sample and convolution channel. Each receiving scale learns a residual coefficient initialized to 1. Each scale then runs through its own MPNN, which maps each token from `d_model_patch` to twice that width. The model aligns the results to the longest patch window, fuses them with learned scale weights and average-pools for classification. The scale weights start equal and sum to one. Short series use proportionally smaller windows.
 
 Use `python main.py --patch_len 8 16 32 --stride 4 8 16` to specify scales and strides. Use `python main.py --patch_len 8 --stride 4` for a single scale.
 Use `--mpnn_mode per_scale_single` (default) for one MPNN per scale or `--mpnn_mode per_scale` for the original pair per scale. Use `--mpnn_mode shared` to share a pair across scales before fusion, or `--mpnn_mode unified` to run a pair after token fusion. In single-scale runs, the pair-based modes use the original per-scale pair. Use `--patch_fusion token_dynamic` for token-dependent weights or `--patch_fusion pooled` for scale weighting after graph processing and pooling. With pooled fusion, `unified` uses per-scale MPNNs. Use the MPNN mode and fusion mode recorded with the checkpoint when loading previous weights. Use `--patch_interaction independent` for checkpoints trained with independent scale encoders.

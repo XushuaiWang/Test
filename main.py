@@ -47,7 +47,7 @@ model_args.add_argument('--dim_ff', type=int, default=128, help='Transformer fee
 model_args.add_argument('--ffn_kernel_size', type=int, default=7,
                         help='Conv-FFN temporal kernel size (positive integer)')
 model_args.add_argument('--num_heads', type=int, default=8, help='Number of attention heads')
-model_args.add_argument('--patch_len', type=int, nargs='+', default=[8,16],
+model_args.add_argument('--patch_len', type=int, nargs='+', default=[8,16,32],
                         help='Patch lengths. Give one length to run a single scale.')
 model_args.add_argument('--stride', type=int, nargs='+',
                         help='One stride for all scales or one per patch length. Defaults to half each patch length.')
@@ -72,22 +72,30 @@ model_args.add_argument('--pap_dropout', type=float, default=0.0, help='Patch av
 
 training = parser.add_argument_group('Training')
 training.add_argument('--epochs', type=int, default=100, help='Number of training epochs')
-training.add_argument('--batch_size', type=int, default=64, help='Batch size')
+training.add_argument('--batch_size', type=int, default=16, help='Batch size')
 training.add_argument('--lr', type=float, default=1e-3, help='Learning rate')
 training.add_argument('--key_metric', choices=('accuracy', 'loss'), default='loss',
                       help='Validation metric used to select the best checkpoint')
 training.add_argument('--seed', default=1234, type=int, help='PyTorch random seed')
 
 runtime = parser.add_argument_group('Runtime')
-runtime.add_argument('--gpu', type=int, default=0, help='CUDA device index, or -1 to force CPU')
+runtime.add_argument('--device', choices=('auto', 'cuda', 'mps', 'cpu'), default='auto',
+                     help='Training device. Auto selects CUDA, then Apple MPS, then CPU')
+runtime.add_argument('--gpu', type=int, default=0, help='CUDA device index, or -1 to force CPU in auto mode')
+runtime.add_argument('--cpu_threads', type=int, default=0,
+                     help='PyTorch CPU threads. Use 0 to keep the PyTorch default')
 
 
 if __name__ == '__main__':
     args = parser.parse_args()
     if args.ffn_kernel_size < 1:
         parser.error('--ffn_kernel_size must be a positive integer')
+    try:
+        device = Initialization(vars(args))
+    except ValueError as error:
+        parser.error(str(error))
     config = Setup(args)
-    device = Initialization(config)
+    pin_memory = device.type == 'cuda'
     dataset_paths = Data_Verifier(config)
     All_Results = ['Datasets', 'PatchMTSC']  # Use to store the accuracy of PatchMTSC in e.g "Result/Datasets/UEA"
 
@@ -105,10 +113,11 @@ if __name__ == '__main__':
             test_dataset = dataset_class(Data['test_data'], Data['test_label'])
 
             train_loader = DataLoader(dataset=train_dataset, batch_size=config['batch_size'], shuffle=True,
-                                      pin_memory=True)
-            val_loader = DataLoader(dataset=val_dataset, batch_size=config['batch_size'], shuffle=True, pin_memory=True)
+                                      pin_memory=pin_memory)
+            val_loader = DataLoader(dataset=val_dataset, batch_size=config['batch_size'], shuffle=True,
+                                    pin_memory=pin_memory)
             test_loader = DataLoader(dataset=test_dataset, batch_size=config['batch_size'], shuffle=True,
-                                     pin_memory=True)
+                                     pin_memory=pin_memory)
             # --------------------------------------------------------------------------------------------------------------
             # -------------------------------------------- Build Model -----------------------------------------------------
             dic_position_results = [problem]
@@ -163,10 +172,11 @@ if __name__ == '__main__':
         test_dataset = dataset_class(Data['test_data'], Data['test_label'])
 
         train_loader = DataLoader(dataset=train_dataset, batch_size=config['batch_size'], shuffle=True,
-                                  pin_memory=True)
-        val_loader = DataLoader(dataset=val_dataset, batch_size=config['batch_size'], shuffle=True, pin_memory=True)
+                                  pin_memory=pin_memory)
+        val_loader = DataLoader(dataset=val_dataset, batch_size=config['batch_size'], shuffle=True,
+                                pin_memory=pin_memory)
         test_loader = DataLoader(dataset=test_dataset, batch_size=config['batch_size'], shuffle=True,
-                                 pin_memory=True)
+                                 pin_memory=pin_memory)
         # --------------------------------------------------------------------------------------------------------------
         # -------------------------------------------- Build Model -----------------------------------------------------
         dic_position_results = [problem]
