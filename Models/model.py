@@ -212,7 +212,7 @@ class DepthwiseConvReLU(nn.Module):
 
 
 class PatchScaleEncoder(nn.Module):
-    def __init__(self, config, seq_len, patch_len, stride):
+    def __init__(self, config, seq_len, patch_len, stride, *, with_mpnn=True, single_mpnn=False):
         super().__init__()
         self.patch_len = patch_len
         self.stride = stride
@@ -253,13 +253,20 @@ class PatchScaleEncoder(nn.Module):
             nn.Linear(dim_ff, patch_dim),
             nn.Dropout(dropout),
         )
-        self.MPNN1 = GraphConvpoolMPNN_block_v6(
-            patch_dim, patch_dim, 9, 9, patch_len, decay=config['weight_decay'],
-        )
-        self.MPNN2 = GraphConvpoolMPNN_block_v6(
-            patch_dim, patch_dim, 9, 9, patch_len, decay=config['weight_decay'],
-        )
-        self.pap = PAP(1, config['pap_dropout'])
+        self.single_mpnn = None
+        if with_mpnn:
+            output_dim = 2 * patch_dim if single_mpnn else patch_dim
+            graph = GraphConvpoolMPNN_block_v6(
+                patch_dim, output_dim, 9, 9, patch_len, decay=config['weight_decay'],
+            )
+            if single_mpnn:
+                self.single_mpnn = graph
+            else:
+                self.MPNN1 = graph
+                self.MPNN2 = GraphConvpoolMPNN_block_v6(
+                    patch_dim, patch_dim, 9, 9, patch_len, decay=config['weight_decay'],
+                )
+            self.pap = PAP(1, config['pap_dropout'])
 
     def encode_tokens(self, x):
         patches = self.padding_patch_layer(x).unfold(-1, self.patch_len, self.stride)
@@ -269,6 +276,8 @@ class PatchScaleEncoder(nn.Module):
         return self.LayerNorm2(attention + self.FeedForward(attention))
 
     def graph_tokens(self, encoded):
+        if self.single_mpnn is not None:
+            return (self.single_mpnn(encoded),)
         return self.MPNN1(encoded), self.MPNN2(encoded)
 
     def pool_tokens(self, encoded, batch_size):
@@ -309,7 +318,7 @@ class CrossScaleAttention(nn.Module):
 
 
 class TokenScaleFusion(nn.Module):
-    def __init__(self, token_dim, target_length, dropout, *, num_learned_scales=None):
+    def __init__(self, token_dim, target_length, *, num_learned_scales=None):
         super().__init__()
         self.target_length = target_length
         self.scorer = None
@@ -319,7 +328,6 @@ class TokenScaleFusion(nn.Module):
             nn.init.zeros_(self.scorer.weight)
         else:
             self.scale_logits = nn.Parameter(torch.zeros(num_learned_scales))
-        self.pool = PAP(1, dropout)
 
     def forward(self, scale_tokens):
         aligned = []
@@ -334,7 +342,25 @@ class TokenScaleFusion(nn.Module):
             weights = self.scorer(features).softmax(dim=2)
         else:
             weights = self.scale_logits.softmax(dim=0).to(features.dtype).view(1, 1, -1, 1)
-        return self.pool((features * weights).sum(dim=2))
+        return (features * weights).sum(dim=2)
+
+
+class DynamicVariableFusion(nn.Module):
+    def __init__(self, feature_dim):
+        super().__init__()
+        attention_dim = min(16, feature_dim)
+        self.query = nn.Linear(feature_dim, attention_dim, bias=False)
+        self.key = nn.Linear(feature_dim, attention_dim, bias=False)
+        self.scale = attention_dim ** -0.5
+        self.strength = nn.Parameter(torch.tensor(0.01))
+
+    def forward(self, features):
+        # Pool time only for scoring. Each variable contributes its full time series as values.
+        descriptors = features.mean(dim=-1).transpose(1, 2)
+        scores = torch.bmm(self.query(descriptors), self.key(descriptors).transpose(1, 2))
+        weights = (scores * self.scale).softmax(dim=-1)
+        context = torch.einsum('bij,bfjt->bfit', weights, features)
+        return features + self.strength * context
 
 
 class PatchMTSC(nn.Module):
@@ -342,6 +368,12 @@ class PatchMTSC(nn.Module):
         'learned_weighted': 'token_fusion.scale_logits',
         'token_dynamic': 'token_fusion.scorer.weight',
         'pooled': 'scale_scorer.weight',
+    }
+    _mpnn_weight_keys = {
+        'per_scale_single': 'scale_encoders.0.single_mpnn.graph_construction.mapping.weight',
+        'shared': 'shared_mpnn.0.graph_construction.mapping.weight',
+        'unified': 'fused_mpnn.0.graph_construction.mapping.weight',
+        'per_scale': 'scale_encoders.0.MPNN1.graph_construction.mapping.weight',
     }
 
     def __init__(self, config, num_classes):
@@ -362,8 +394,22 @@ class PatchMTSC(nn.Module):
         )
 
         scales = _resolve_patch_scales(config, seq_len)
+        fusion_mode = config.get('patch_fusion', 'learned_weighted')
+        if fusion_mode not in self._fusion_weight_keys:
+            raise ValueError(f'Unsupported patch fusion mode: {fusion_mode}')
+        self.fusion_mode = fusion_mode if len(scales) > 1 else None
+        # Checkpoint configurations predating this option used per-scale graphs.
+        mpnn_mode = config.get('mpnn_mode', 'per_scale')
+        if mpnn_mode not in self._mpnn_weight_keys:
+            raise ValueError(f'Unsupported MPNN mode: {mpnn_mode}')
+        use_fused_mpnn = mpnn_mode == 'unified' and self.fusion_mode in ('learned_weighted', 'token_dynamic')
+        use_shared_mpnn = mpnn_mode == 'shared' and self.fusion_mode is not None
+        use_single_mpnn = mpnn_mode == 'per_scale_single'
+        self.mpnn_mode = mpnn_mode if use_fused_mpnn or use_shared_mpnn or use_single_mpnn else 'per_scale'
         self.scale_encoders = nn.ModuleList(
-            PatchScaleEncoder(config, seq_len, patch_len, stride) for patch_len, stride in scales
+            PatchScaleEncoder(config, seq_len, patch_len, stride,
+                              with_mpnn=not (use_fused_mpnn or use_shared_mpnn), single_mpnn=use_single_mpnn)
+            for patch_len, stride in scales
         )
         self.cross_scale = None
         if len(scales) > 1 and config.get('patch_interaction', 'cross_attention') == 'cross_attention':
@@ -371,40 +417,74 @@ class PatchMTSC(nn.Module):
                 [length for length, _ in scales], config['d_model_patch'],
                 config['num_heads'], config['dropout'],
             )
-        fusion_mode = config.get('patch_fusion', 'learned_weighted')
-        if fusion_mode not in self._fusion_weight_keys:
-            raise ValueError(f'Unsupported patch fusion mode: {fusion_mode}')
-        self.fusion_mode = fusion_mode if len(scales) > 1 else None
-        token_dim = config['d_model_patch'] * 2
-        feature_dim = emb_size * token_dim
+        patch_dim = config['d_model_patch']
+        feature_dim = emb_size * (2 * patch_dim)
+        self.fused_mpnn = None
+        self.shared_mpnn = None
         self.token_fusion = None
         self.scale_scorer = None
+        target_length = max(length for length, _ in scales)
         if self.fusion_mode == 'pooled':
             self.scale_scorer = nn.Linear(feature_dim, 1, bias=False)
         elif self.fusion_mode is not None:
             self.token_fusion = TokenScaleFusion(
-                token_dim, max(length for length, _ in scales), config['pap_dropout'],
+                patch_dim if use_fused_mpnn else 2 * patch_dim, target_length,
                 num_learned_scales=len(scales) if fusion_mode == 'learned_weighted' else None,
             )
+        if self.token_fusion is not None or use_shared_mpnn:
+            self.token_pool = PAP(1, config['pap_dropout'])
+        if use_fused_mpnn or use_shared_mpnn:
+            graphs = nn.ModuleList(
+                GraphConvpoolMPNN_block_v6(patch_dim, patch_dim, 9, 9, target_length,
+                                           decay=config['weight_decay'])
+                for _ in range(2)
+            )
+            if use_fused_mpnn:
+                self.fused_mpnn = graphs
+            else:
+                self.shared_mpnn = graphs
         self.out = nn.Linear(feature_dim, num_classes)
+        # Configurations saved before variable fusion used only the spatial convolution.
+        variable_mode = config.get('variable_fusion', 'none')
+        if variable_mode not in ('dynamic', 'none'):
+            raise ValueError(f'Unsupported variable fusion mode: {variable_mode}')
+        self.variable_fusion = (
+            DynamicVariableFusion(emb_size * 4)
+            if variable_mode == 'dynamic' and channel_size > 1 else nn.Identity()
+        )
 
     def forward(self, x):
-        embedded = self.embed_layer2(self.embed_layer(x.unsqueeze(1))).squeeze(2)
-        if self.cross_scale is None and self.token_fusion is None:
+        features = self.embed_layer(x.unsqueeze(1))
+        embedded = self.embed_layer2(self.variable_fusion(features)).squeeze(2)
+        if self.cross_scale is None and self.token_fusion is None and self.shared_mpnn is None:
             scale_features = [encoder(embedded) for encoder in self.scale_encoders]
         else:
             tokens = [encoder.encode_tokens(embedded) for encoder in self.scale_encoders]
             if self.cross_scale is not None:
                 tokens = self.cross_scale(tokens)
-            if self.token_fusion is not None:
-                scale_tokens = [
-                    torch.cat(encoder.graph_tokens(branch), dim=-1)
-                    for encoder, branch in zip(self.scale_encoders, tokens)
+            if self.fused_mpnn is not None:
+                fused = self.token_fusion(tokens)
+                graph_features = torch.cat([mpnn(fused) for mpnn in self.fused_mpnn], dim=-1)
+                return self.out(self.token_pool(graph_features).reshape(x.size(0), -1))
+            if self.shared_mpnn is not None or self.token_fusion is not None:
+                if self.shared_mpnn is not None:
+                    scale_tokens = [
+                        torch.cat([mpnn(branch) for mpnn in self.shared_mpnn], dim=-1)
+                        for branch in tokens
+                    ]
+                else:
+                    scale_tokens = [
+                        torch.cat(encoder.graph_tokens(branch), dim=-1)
+                        for encoder, branch in zip(self.scale_encoders, tokens)
+                    ]
+                if self.token_fusion is not None:
+                    graph_features = self.token_fusion(scale_tokens)
+                    return self.out(self.token_pool(graph_features).reshape(x.size(0), -1))
+                scale_features = [self.token_pool(branch).reshape(x.size(0), -1) for branch in scale_tokens]
+            else:
+                scale_features = [
+                    encoder.pool_tokens(branch, x.size(0)) for encoder, branch in zip(self.scale_encoders, tokens)
                 ]
-                return self.out(self.token_fusion(scale_tokens).reshape(x.size(0), -1))
-            scale_features = [
-                encoder.pool_tokens(branch, x.size(0)) for encoder, branch in zip(self.scale_encoders, tokens)
-            ]
         if self.scale_scorer is None:
             return self.out(scale_features[0])
 
@@ -415,6 +495,11 @@ class PatchMTSC(nn.Module):
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
                               missing_keys, unexpected_keys, error_msgs):
         # The training loader uses strict=False. Detect incompatible fusion modes there too.
+        has_variable_fusion = prefix + 'variable_fusion.query.weight' in state_dict
+        if has_variable_fusion != isinstance(self.variable_fusion, DynamicVariableFusion):
+            mode = 'dynamic' if has_variable_fusion else 'none'
+            error_msgs.append(f'Load this checkpoint with --variable_fusion {mode}.')
+            return
         checkpoint_fusion = next(
             (mode for mode, key in self._fusion_weight_keys.items() if prefix + key in state_dict), None,
         )
@@ -428,10 +513,17 @@ class PatchMTSC(nn.Module):
                 error_msgs.append(f'Load this multiscale checkpoint with --patch_interaction {mode}.')
                 return
         # Older checkpoints stored the one encoder's parameters directly on PatchMTSC.
-        if prefix + 'W_P.weight' in state_dict:
-            if len(self.scale_encoders) != 1:
-                error_msgs.append('Load a single-scale PatchMTSC checkpoint using one patch length and stride.')
-                return
+        legacy_single_scale = prefix + 'W_P.weight' in state_dict
+        if legacy_single_scale and len(self.scale_encoders) != 1:
+            error_msgs.append('Load a single-scale PatchMTSC checkpoint using one patch length and stride.')
+            return
+        checkpoint_mpnn = 'per_scale' if legacy_single_scale else next(
+            (mode for mode, key in self._mpnn_weight_keys.items() if prefix + key in state_dict), None,
+        )
+        if checkpoint_mpnn is not None and checkpoint_mpnn != self.mpnn_mode:
+            error_msgs.append(f'Load this checkpoint with --mpnn_mode {checkpoint_mpnn}.')
+            return
+        if legacy_single_scale:
             for name in self.scale_encoders[0].state_dict():
                 old_key = prefix + name
                 if old_key in state_dict:
@@ -613,8 +705,13 @@ class GraphConvpoolMPNN_block_v6(nn.Module):
 
 
     def forward(self, x):
+        num_nodes = x.size(1)
+        if num_nodes > self.time_window_size:
+            raise ValueError(f'MPNN supports up to {self.time_window_size} nodes, received {num_nodes}.')
+        # The leading submatrix gives the same relative-distance weights for a shorter scale.
+        distance_weights = self.pre_relation[:num_nodes, :num_nodes]
         A_input = self.graph_construction(x)
-        A_input = A_input*self.pre_relation
+        A_input = A_input * distance_weights
 
         input_con_ = torch.transpose(x, -1, -2)
         input_con_ = self.BN(input_con_)

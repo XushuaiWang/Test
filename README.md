@@ -13,14 +13,18 @@ Downloads are stored under `Dataset/UEA/Multivariate_ts/` by default. You can al
 
 UEA caches record `--Norm` and `--val_ratio`. Changing either option or opening a cache without these settings rebuilds it from the original `.ts` files.
 
+## Variable fusion
+
+PatchMTSC applies sample-specific variable attention between the temporal and spatial convolutions by default (`--variable_fusion dynamic`). Time-averaged features determine one attention matrix per sample. It mixes the full temporal features across variables through a residual connection with a learnable coefficient initialized to 0.01. Single-variable inputs bypass this step. Use `--variable_fusion none` for the baseline and for checkpoints trained before variable fusion was added.
+
 ## Patch scales
 
-PatchMTSC defaults to patch lengths `8 16` and strides `4 8`. Each token represents a position within the patch window, aggregated across sliding patches. After within-scale encoding, each token attends to tokens from the other scales in the same sample and convolution channel. Each receiving scale learns one scalar coefficient, initialized to 1, that multiplies the incoming context before residual addition. After graph processing, the model aligns relative positions to the longest patch window and uses one learned weight per scale, shared across samples, channels, and token positions. The weights start equal and sum to one. The fused tokens are then pooled for classification. Short series use proportionally smaller windows.
+PatchMTSC defaults to patch lengths `8 16` and strides `4 8`. Each token represents a position within the patch window, aggregated across sliding patches. After within-scale encoding, each token attends to tokens from the other scales in the same sample and convolution channel. Each receiving scale learns a residual coefficient initialized to 1. Each scale then runs through its own MPNN, which maps each token from `d_model_patch` to twice that width. The model aligns the results to the longest patch window, fuses them with learned scale weights and average-pools for classification. The scale weights start equal and sum to one. Short series use proportionally smaller windows.
 
-Use `python main.py --patch_len 8 16 32 --stride 4 8 16` to specify scales and strides. Use `python main.py --patch_len 16 --stride 8` for the original single-scale configuration.
-Use `--patch_fusion token_dynamic` for token-dependent weights and `--patch_fusion pooled` for weighting after pooling. Use the fusion mode recorded with the checkpoint when loading previous weights. Use `--patch_interaction independent` for checkpoints trained with independent scale encoders.
+Use `python main.py --patch_len 8 16 32 --stride 4 8 16` to specify scales and strides. Use `python main.py --patch_len 8 --stride 4` for a single scale.
+Use `--mpnn_mode per_scale_single` (default) for one MPNN per scale or `--mpnn_mode per_scale` for the original pair per scale. Use `--mpnn_mode shared` to share a pair across scales before fusion, or `--mpnn_mode unified` to run a pair after token fusion. In single-scale runs, the pair-based modes use the original per-scale pair. Use `--patch_fusion token_dynamic` for token-dependent weights or `--patch_fusion pooled` for scale weighting after graph processing and pooling. With pooled fusion, `unified` uses per-scale MPNNs. Use the MPNN mode and fusion mode recorded with the checkpoint when loading previous weights. Use `--patch_interaction independent` for checkpoints trained with independent scale encoders.
 
-Each PatchMTSC Transformer branch uses a Conv-FFN. A depthwise convolution mixes neighboring token positions in the expanded hidden features before ReLU. The kernel size defaults to `3`. Set it with `python main.py --ffn_kernel_size 5`. A Conv-FFN checkpoint uses the kernel size it was trained with. Checkpoints from before Conv-FFN initialize the convolution to the identity.
+Each PatchMTSC Transformer branch uses a Conv-FFN. A depthwise convolution mixes neighboring token positions in the expanded hidden features before ReLU. The CLI defaults to a kernel size of `7`. Set it with `python main.py --ffn_kernel_size 5`. A Conv-FFN checkpoint uses the kernel size it was trained with. Checkpoints from before Conv-FFN initialize the convolution to the identity.
 
 ## Checkpoint selection
 
