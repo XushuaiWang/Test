@@ -106,6 +106,10 @@ def load_model(model, model_path, optimizer=None, resume=False, change_output=Fa
             }
             if 'cross_scale.attention.in_proj_weight' in state_dict and 'cross_scale.alpha' not in state_dict:
                 new_params.add(model.cross_scale.alpha)
+            new_params.update(
+                param for name, param in model.named_parameters()
+                if (name.startswith('token_pool.') or '.pap.' in name) and name not in state_dict
+            )
             if new_params:
                 # Start new parameters without optimizer history and preserve the saved states by position.
                 groups = saved_optimizer['param_groups']

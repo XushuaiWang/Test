@@ -30,13 +30,15 @@ parser = argparse.ArgumentParser(description='Train and evaluate PatchMTSC.')
 data = parser.add_argument_group('Data and output')
 data.add_argument('--data_path', default='Dataset/UEA/', choices=('Dataset/UEA/', 'Dataset/Segmentation/'),
                   help='Dataset archive')
-data.add_argument('--single_dataset', default='Libras', help='Dataset to train in single-dataset mode')
+data.add_argument('--single_dataset', default='JapaneseVowels', help='Dataset to train in single-dataset mode')
 data.add_argument('--runs_number', type=bool, default=False, help='Pass True to run all datasets')
 data.add_argument('--Norm', type=parse_normalization, default=False, help='Normalize UEA data (True or False)')
 data.add_argument('--val_ratio', type=float, default=0.2, help='Validation fraction when preprocessing UEA data')
 data.add_argument('--output_dir', default='Results', help='Root directory for checkpoints and results')
 
 model_args = parser.add_argument_group('Model')
+model_args.add_argument('--temporal_cnn', choices=('multiscale_3', 'multiscale', 'single'), default='multiscale_3',
+                        help='Choose the 3-branch, 4-branch, or original single temporal convolution')
 model_args.add_argument('--variable_fusion', choices=('dynamic', 'none'), default='dynamic',
                         help='Mix original variables with sample-specific attention before spatial convolution')
 model_args.add_argument('--Net_Type', default=['C-T'], choices=('T', 'C-T'),
@@ -47,7 +49,7 @@ model_args.add_argument('--dim_ff', type=int, default=128, help='Transformer fee
 model_args.add_argument('--ffn_kernel_size', type=int, default=7,
                         help='Conv-FFN temporal kernel size (positive integer)')
 model_args.add_argument('--num_heads', type=int, default=8, help='Number of attention heads')
-model_args.add_argument('--patch_len', type=int, nargs='+', default=[8,16,32],
+model_args.add_argument('--patch_len', type=int, nargs='+', default=[8,16],
                         help='Patch lengths. Give one length to run a single scale.')
 model_args.add_argument('--stride', type=int, nargs='+',
                         help='One stride for all scales or one per patch length. Defaults to half each patch length.')
@@ -66,15 +68,15 @@ model_args.add_argument('--mpnn_mode', choices=('per_scale_single', 'per_scale',
                         help='Use one MPNN per scale or select how to arrange a pair of MPNNs')
 model_args.add_argument('--mpnn_graph', choices=('local_global', 'distance'), default='local_global',
                         help='Fuse local and global neighbors or use the original distance graph in single MPNNs')
-model_args.add_argument('--weight_decay', type=float, default=0.5, help='Graph distance decay setting')
+model_args.add_argument('--weight_decay', type=float, default=1, help='Graph distance decay setting')
 model_args.add_argument('--dropout', type=float, default=0.5, help='Attention and feed-forward dropout')
-model_args.add_argument('--pap_dropout', type=float, default=0.0, help='Patch average pooling dropout')
+model_args.add_argument('--pap_dropout', type=float, default=0.0, help='Residual attention pooling dropout')
 
 training = parser.add_argument_group('Training')
 training.add_argument('--epochs', type=int, default=100, help='Number of training epochs')
 training.add_argument('--batch_size', type=int, default=16, help='Batch size')
 training.add_argument('--lr', type=float, default=1e-3, help='Learning rate')
-training.add_argument('--key_metric', choices=('accuracy', 'loss'), default='loss',
+training.add_argument('--key_metric', choices=('accuracy', 'loss'), default='accuracy',
                       help='Validation metric used to select the best checkpoint')
 training.add_argument('--seed', default=1234, type=int, help='PyTorch random seed')
 

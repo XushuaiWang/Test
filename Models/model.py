@@ -213,7 +213,7 @@ class DepthwiseConvReLU(nn.Module):
 
 class PatchScaleEncoder(nn.Module):
     def __init__(self, config, seq_len, patch_len, stride, *, with_mpnn=True, single_mpnn=False,
-                 graph_mode='distance'):
+                 graph_mode='distance', with_pool=True):
         super().__init__()
         self.patch_len = patch_len
         self.stride = stride
@@ -267,7 +267,8 @@ class PatchScaleEncoder(nn.Module):
                 self.MPNN2 = GraphConvpoolMPNN_block_v6(
                     patch_dim, patch_dim, 9, 9, patch_len, decay=config['weight_decay'],
                 )
-            self.pap = PAP(1, config['pap_dropout'])
+            if with_pool:
+                self.pap = ResidualAttentionPooling(output_dim, config['pap_dropout'])
 
     def encode_tokens(self, x):
         patches = self.padding_patch_layer(x).unfold(-1, self.patch_len, self.stride)
@@ -350,6 +351,20 @@ class TokenScaleFusion(nn.Module):
         return (features * weights).sum(dim=2)
 
 
+class MultiReceptiveFieldTemporalConv(nn.Module):
+    def __init__(self, feature_dim, dilations):
+        super().__init__()
+        branch_width, extra_channels = divmod(feature_dim, len(dilations))
+        self.branches = nn.ModuleList(
+            nn.Conv2d(1, branch_width + int(index < extra_channels), kernel_size=(1, 3),
+                      dilation=(1, dilation), padding=(0, dilation))
+            for index, dilation in enumerate(dilations)
+        )
+
+    def forward(self, x):
+        return torch.cat([branch(x) for branch in self.branches], dim=1)
+
+
 class DynamicVariableFusion(nn.Module):
     def __init__(self, feature_dim):
         super().__init__()
@@ -369,6 +384,12 @@ class DynamicVariableFusion(nn.Module):
 
 
 class PatchMTSC(nn.Module):
+    _temporal_weight_keys = {
+        # Match the fourth branch before the first branch shared by both variants.
+        'multiscale': 'embed_layer.0.branches.3.weight',
+        'multiscale_3': 'embed_layer.0.branches.0.weight',
+        'single': 'embed_layer.0.weight',
+    }
     _fusion_weight_keys = {
         'learned_weighted': 'token_fusion.scale_logits',
         'token_dynamic': 'token_fusion.scorer.weight',
@@ -387,8 +408,16 @@ class PatchMTSC(nn.Module):
         emb_size = config['emb_size']
         if any(width < 4 or width % 4 for width in (emb_size, config['d_model_patch'])):
             raise ValueError('PatchMTSC GroupNorm requires emb_size and d_model_patch to be positive multiples of 4.')
+        self.temporal_cnn = config.get('temporal_cnn', 'multiscale_3')
+        if self.temporal_cnn not in self._temporal_weight_keys:
+            raise ValueError(f'Unsupported temporal CNN: {self.temporal_cnn}')
+        if self.temporal_cnn == 'single':
+            temporal_conv = nn.Conv2d(1, emb_size * 4, kernel_size=(1, 8), padding='same')
+        else:
+            dilations = (1, 2, 4, 8) if self.temporal_cnn == 'multiscale' else (1, 2, 4)
+            temporal_conv = MultiReceptiveFieldTemporalConv(emb_size * 4, dilations)
         self.embed_layer = nn.Sequential(
-            nn.Conv2d(1, emb_size * 4, kernel_size=(1, 8), padding='same'),
+            temporal_conv,
             nn.GroupNorm(4, emb_size * 4),
             nn.GELU(),
         )
@@ -419,7 +448,8 @@ class PatchMTSC(nn.Module):
         self.scale_encoders = nn.ModuleList(
             PatchScaleEncoder(config, seq_len, patch_len, stride,
                               with_mpnn=not (use_fused_mpnn or use_shared_mpnn),
-                              single_mpnn=use_single_mpnn, graph_mode=self.mpnn_graph)
+                              single_mpnn=use_single_mpnn, graph_mode=self.mpnn_graph,
+                              with_pool=self.fusion_mode in (None, 'pooled'))
             for patch_len, stride in scales
         )
         self.cross_scale = None
@@ -443,7 +473,7 @@ class PatchMTSC(nn.Module):
                 num_learned_scales=len(scales) if fusion_mode == 'learned_weighted' else None,
             )
         if self.token_fusion is not None or use_shared_mpnn:
-            self.token_pool = PAP(1, config['pap_dropout'])
+            self.token_pool = ResidualAttentionPooling(2 * patch_dim, config['pap_dropout'])
         if use_fused_mpnn or use_shared_mpnn:
             graphs = nn.ModuleList(
                 GraphConvpoolMPNN_block_v6(patch_dim, patch_dim, 9, 9, target_length,
@@ -505,7 +535,13 @@ class PatchMTSC(nn.Module):
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
                               missing_keys, unexpected_keys, error_msgs):
-        # The training loader uses strict=False. Detect incompatible fusion modes there too.
+        # Detect architecture mismatches even when the training loader uses strict=False.
+        checkpoint_temporal = next(
+            (mode for mode, key in self._temporal_weight_keys.items() if prefix + key in state_dict), None,
+        )
+        if checkpoint_temporal is not None and checkpoint_temporal != self.temporal_cnn:
+            error_msgs.append(f'Load this checkpoint with --temporal_cnn {checkpoint_temporal}.')
+            return
         has_variable_fusion = prefix + 'variable_fusion.query.weight' in state_dict
         if has_variable_fusion != isinstance(self.variable_fusion, DynamicVariableFusion):
             mode = 'dynamic' if has_variable_fusion else 'none'
@@ -754,16 +790,29 @@ class GraphConvpoolMPNN_block_v6(nn.Module):
 
         return X_output
 
-class PAP(nn.Module):
-    def __init__(self, pap_dim, dropout_ratio):
 
-        super(PAP, self).__init__()
-        self.pap_dim = pap_dim
-        self.dropout = nn.Dropout(p=dropout_ratio, inplace=False)
+class ResidualAttentionPooling(nn.Module):
+    _version = 2
+    _initial_strength = 0.1
 
-    def forward(self, X):
+    def __init__(self, feature_dim, dropout):
+        super().__init__()
+        self.scorer = nn.Linear(feature_dim, 1, bias=False)
+        nn.init.zeros_(self.scorer.weight)
+        self.strength = nn.Parameter(torch.tensor(self._initial_strength))
+        self.dropout = nn.Dropout(dropout)
 
-        out = torch.mean(X, self.pap_dim)
-        out = self.dropout(out)
+    def forward(self, tokens):
+        mean = tokens.mean(dim=1)
+        weights = self.scorer(tokens).softmax(dim=1)
+        attended = (tokens * weights).sum(dim=1)
+        return self.dropout(mean + self.strength * (attended - mean))
 
-        return out
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        # Average pooling had no weights. Uniform attention reproduces its output.
+        if local_metadata.get('version', 1) < 2:
+            state_dict.setdefault(prefix + 'scorer.weight', torch.zeros_like(self.scorer.weight))
+            state_dict.setdefault(prefix + 'strength', torch.full_like(self.strength, self._initial_strength))
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
